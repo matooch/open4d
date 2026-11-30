@@ -98,7 +98,10 @@ fn clicking_empty_panel_space_clears_object_and_material_selection() {
     let objects = rect(&h, "Objects");
     let attributes = rect(&h, "Attributes");
     let timeline = rect(&h, "Materials");
-    let above_attributes = pos2(objects.center().x, attributes.top() - 24.0);
+    let in_object_tree = pos2(
+        objects.center().x + 70.0,
+        (objects.bottom() + attributes.top()) * 0.5,
+    );
     let below_cards = pos2(timeline.right() + 200.0, timeline.bottom() + 130.0);
     let click_empty = |h: &mut Harness<'_, Editor>, pos| {
         h.hover_at(pos);
@@ -110,13 +113,17 @@ fn clicking_empty_panel_space_clears_object_and_material_selection() {
                 pressed,
                 modifiers: Modifiers::NONE,
             });
-            h.run();
+            h.step();
         }
+        h.run();
     };
     let depth = h.state().state.doc.undo_depth();
-    for pos in [above_attributes, below_cards] {
+    for pos in [in_object_tree, below_cards] {
         click_empty(&mut h, pos);
-        assert!(h.state().state.selection.nodes.is_empty());
+        assert!(
+            h.state().state.selection.nodes.is_empty(),
+            "blank click at {pos:?}"
+        );
         assert_eq!(h.state().state.selection.active, None);
         assert_eq!(h.state().state.selection.anchor, None);
         h.get_by_label("Nothing selected");
@@ -127,6 +134,35 @@ fn clicking_empty_panel_space_clears_object_and_material_selection() {
         h.run();
     }
     assert_eq!(h.state().state.doc.undo_depth(), depth);
+}
+
+#[test]
+fn a_standalone_tool_rail_fits_its_buttons_even_with_a_wide_saved_left_dock() {
+    let mut h = harness();
+    let mut layout = h.state().layout();
+    layout.sizes.left_width = 180.0;
+    h.state_mut().set_layout(layout);
+    h.run();
+
+    let button = rect(&h, "Extrude (tool rail)");
+    let viewport = h.state().view_rect();
+    let gap = viewport.left() - button.right();
+    assert!(button.width() >= BUTTONS.palette[0]);
+    assert!((0.0..=10.0).contains(&gap), "tool rail gap: {gap}");
+
+    h.state_mut()
+        .state
+        .dock
+        .move_panel(Panel::Attributes, Area::Left);
+    h.run();
+    assert!(h.state().view_rect().left() > viewport.left() + 100.0);
+
+    h.state_mut()
+        .state
+        .dock
+        .move_panel(Panel::Attributes, Area::RightBottom);
+    h.run();
+    assert!((h.state().view_rect().left() - viewport.left()).abs() < 2.0);
 }
 
 #[test]
@@ -429,15 +465,9 @@ fn the_timeline_ruler_labels_every_five_frames_at_the_reference_width() {
     }
 }
 
-#[test]
-fn dragging_a_panel_tab_to_the_viewport_edge_creates_a_side_dock() {
+fn drag_panel(h: &mut Harness<'_, Editor>, start: egui::Pos2, end: egui::Pos2) {
     use egui::{Event, Modifiers, PointerButton};
 
-    let mut h = harness();
-    h.run();
-    let start = rect(&h, "Attributes").center();
-    let view = h.state().view_rect();
-    let end = view.left_center() + egui::vec2(14.0, 0.0);
     h.hover_at(start);
     h.run();
     h.event(Event::PointerButton {
@@ -458,10 +488,56 @@ fn dragging_a_panel_tab_to_the_viewport_edge_creates_a_side_dock() {
         modifiers: Modifiers::NONE,
     });
     h.run();
-    assert_eq!(
-        h.state().state.dock.area_of(Panel::Attributes),
-        Some(Area::Left)
-    );
+}
+
+#[test]
+fn dragging_a_panel_tab_to_the_viewport_edge_creates_a_side_dock() {
+    let mut h = harness();
+    h.run();
+    let start = rect(&h, "Attributes").center();
+    let end = h.state().view_rect().left_center() + egui::vec2(14.0, 0.0);
+    drag_panel(&mut h, start, end);
+    let dock = &h.state().state.dock;
+    assert_eq!(dock.area_of(Panel::Attributes), Some(Area::Center));
+    assert!(dock.is_visible(Panel::Attributes) && dock.is_visible(Panel::Viewport));
+    assert!(rect(&h, "Attributes").right() < h.state().view_rect().left());
+}
+
+#[test]
+fn coordinates_dock_below_attributes_resize_and_survive_layout_reload() {
+    let mut h = harness();
+    h.get_by_label("Cube (toolbar)").click();
+    h.run();
+    let source = rect(&h, "Coordinates").center();
+    let attributes = rect(&h, "Attributes");
+    let status = rect(&h, &help_text(GizmoMode::Translate, ModeArg::Model));
+    let below = egui::pos2(attributes.center().x + 50.0, status.top() - 20.0);
+    drag_panel(&mut h, source, below);
+    let dock = &h.state().state.dock;
+    assert_eq!(dock.area_of(Panel::Coordinates), Some(Area::RightBottom));
+    assert!(dock.is_visible(Panel::Coordinates) && dock.is_visible(Panel::Attributes));
+    let initial = rect(&h, "Coordinates");
+    assert!(initial.top() > rect(&h, "Attributes").bottom() + 24.0);
+
+    let resize = rect(&h, "Resize dock split").center();
+    drag_panel(&mut h, resize, resize - egui::vec2(0.0, 64.0));
+    let resized = rect(&h, "Coordinates");
+    assert!(resized.top() < initial.top() - 32.0);
+    let layout = h.state().layout();
+    let decoded = Layout::from_json(&layout.to_json()).unwrap();
+    assert_eq!(decoded, layout);
+    h.state_mut().set_layout(decoded);
+    h.run();
+    assert!((rect(&h, "Coordinates").top() - resized.top()).abs() < 4.0);
+
+    // Moving the panel back into the middle of Attributes restores a tab group.
+    let from = rect(&h, "Coordinates").center();
+    let into = egui::pos2(resize.x, (attributes.bottom() + resized.top()) * 0.5);
+    drag_panel(&mut h, from, into);
+    let dock = &h.state().state.dock;
+    assert!(dock.is_visible(Panel::Coordinates));
+    assert!(!dock.is_visible(Panel::Attributes));
+    assert!(h.query_by_label("Resize dock split").is_none());
 }
 
 #[test]

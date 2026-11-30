@@ -29,7 +29,7 @@ use crate::components::{
 use crate::content_browser::{BrowserAction, menu_entries};
 use crate::coordinates::{CoordDraft, Mixed, Space, Third, coord_view_multi};
 use crate::dock::{Area, Panel};
-use crate::icons::{icon_name, ui_image};
+use crate::icons::{creation_tint, icon_name, node_tint, ui_image};
 use crate::keymap_editor::KeyMapEditor;
 use crate::layout::{CLONE_TOOLSET, CommandButton, Layout, Sizes, command_bar, tool_palette};
 use crate::manipulate::{apply_axis_drag, apply_drag_edit, apply_transform_edits, edit_drafts};
@@ -145,7 +145,7 @@ pub struct Editor {
     layout_store: LayoutStore,
     /// Bumped on every `set_layout`: egui forgets the remembered panel sizes (UI.md §21.2).
     layout_gen: u32,
-    dock_rects: [Option<egui::Rect>; Area::ALL.len()],
+    dock_rects: Vec<(Area, Option<Panel>, egui::Rect)>,
     /// The name field of the "Save layout as" window while it is open.
     save_layout_name: Option<String>,
     coord_space: Space,
@@ -249,7 +249,7 @@ impl Editor {
             workspace: "Standard".into(),
             layout_store: LayoutStore::default(),
             layout_gen: 0,
-            dock_rects: [None; Area::ALL.len()],
+            dock_rects: Vec::new(),
             save_layout_name: None,
             coord_space: Space::Local,
             coord_third: Third::Scale,
@@ -541,8 +541,8 @@ impl Editor {
     /// Draws the whole editor. `rs` is `None` without a GPU (tests).
     pub fn show(&mut self, ui: &mut Ui, rs: Option<&egui_wgpu::RenderState>) {
         // Older saved layouts can contain the retired standalone preview.
-        if let Some(area) = self.state.dock.area_of(Panel::InteractiveRender) {
-            let showing_preview = self.state.dock.active(area) == Some(Panel::InteractiveRender);
+        if self.state.dock.area_of(Panel::InteractiveRender).is_some() {
+            let showing_preview = self.state.dock.is_visible(Panel::InteractiveRender);
             self.state.dock.close(Panel::InteractiveRender);
             if showing_preview {
                 self.state.dock.reveal(Panel::Viewport);
@@ -584,31 +584,34 @@ impl Editor {
         egui::Panel::bottom("status")
             .exact_size(crate::layout::WINDOW.status_bar)
             .show(ui, |ui| self.status_bar(ui));
-        self.dock_rects.fill(None);
+        self.dock_rects.clear();
         let sizes = self.sizes;
         let salt = self.layout_gen;
         if !self.state.dock.tabs(Area::Top).is_empty() {
-            let panel = egui::Panel::top("area_top")
+            egui::Panel::top("area_top")
                 .resizable(true)
                 .min_size(crate::layout::WINDOW.command_bar)
                 .show(ui, |ui| self.area(ui, Area::Top, rs));
-            self.dock_rects[Area::Top as usize] = Some(panel.response.rect);
         }
-        let animation_dock = self
-            .state
-            .dock
-            .tabs(Area::Bottom)
-            .iter()
-            .any(|panel| panel.animation_tab().is_some());
+        let animation_dock = Panel::ALL.into_iter().any(|panel| {
+            panel.animation_tab().is_some() && self.state.dock.area_of(panel) == Some(Area::Bottom)
+        });
         if !animation_dock {
             self.bottom_dock(ui, rs);
         }
+        let left = self.state.dock.root(Area::Left);
         if !self.state.dock.tabs(Area::Left).is_empty() {
-            let panel = egui::Panel::left(("area_left", salt))
-                .resizable(true)
-                .default_size(sizes.left_width)
-                .show(ui, |ui| self.area(ui, Area::Left, rs));
-            self.dock_rects[Area::Left as usize] = Some(panel.response.rect);
+            let compact = left.split.is_none() && left.tabs == [Panel::ToolPalette];
+            let dock = egui::Panel::left(("area_left", salt, compact)).resizable(!compact);
+            let dock = if compact {
+                dock.exact_size(crate::layout::WINDOW.tool_strip).frame(
+                    egui::Frame::side_top_panel(ui.style())
+                        .inner_margin(egui::Margin::symmetric(4, 2)),
+                )
+            } else {
+                dock.default_size(sizes.left_width)
+            };
+            dock.show(ui, |ui| self.area(ui, Area::Left, rs));
         }
         let (top, bottom) = (
             !self.state.dock.tabs(Area::RightTop).is_empty(),
@@ -627,11 +630,10 @@ impl Editor {
                     }
                     if top && bottom {
                         let h = ui.available_height();
-                        let panel = egui::Panel::top(("area_right_top", salt))
+                        egui::Panel::top(("area_right_top", salt))
                             .resizable(true)
                             .default_size(h * sizes.right_top_fraction)
                             .show(ui, |ui| self.area(ui, Area::RightTop, rs));
-                        self.dock_rects[Area::RightTop as usize] = Some(panel.response.rect);
                         self.area(ui, Area::RightBottom, rs);
                     } else if top {
                         self.area(ui, Area::RightTop, rs);
@@ -645,12 +647,7 @@ impl Editor {
         }
         egui::CentralPanel::no_frame().show(ui, |ui| self.area(ui, Area::Center, rs));
         self.dock_drop(ui);
-        let viewport_active = self
-            .state
-            .dock
-            .area_of(Panel::Viewport)
-            .and_then(|area| self.state.dock.active(area))
-            == Some(Panel::Viewport)
+        let viewport_active = self.state.dock.is_visible(Panel::Viewport)
             && self.state.display == DisplayMode::Render;
         let visible = self.state.views.visible();
         for pane in Pane::ALL {
@@ -660,7 +657,7 @@ impl Editor {
         }
         let key_map_area = self.state.dock.area_of(Panel::KeyMap);
         self.keymap_editor.open = key_map_area.is_some();
-        if key_map_area.and_then(|area| self.state.dock.active(area)) != Some(Panel::KeyMap) {
+        if !self.state.dock.is_visible(Panel::KeyMap) {
             self.keymap_editor.cancel();
         }
         if self.state.dock.area_of(Panel::Preferences).is_none() {
@@ -1027,10 +1024,8 @@ impl Editor {
                                     if CHARACTER_TYPES.contains(&type_id.as_str()) {
                                         continue;
                                     }
-                                    if ui.button(label).clicked() {
-                                        self.run(("object.create", json!({"type": type_id})));
-                                        ui.close();
-                                    }
+                                    let command = ("object.create", json!({"type": type_id}));
+                                    self.creation_item(ui, &label, &type_id, command);
                                 }
                             });
                     });
@@ -1281,11 +1276,12 @@ impl Editor {
         let Some(active) = self.state.dock.active(Area::Bottom) else {
             return;
         };
-        let expanded = matches!(
-            active,
-            Panel::DopeSheet | Panel::ValueGraph | Panel::Materials
-        );
-        let compact = active == Panel::Timeline;
+        let expanded = self.state.dock.root(Area::Bottom).split.is_some()
+            || matches!(
+                active,
+                Panel::DopeSheet | Panel::ValueGraph | Panel::Materials
+            );
+        let compact = !expanded && active == Panel::Timeline;
         let compact_height = if ui.available_width() < 650.0 {
             148.0
         } else {
@@ -1308,7 +1304,7 @@ impl Editor {
         } else {
             30.0
         };
-        let panel = egui::Panel::bottom(("area_bottom", self.layout_gen, expanded, compact))
+        egui::Panel::bottom(("area_bottom", self.layout_gen, expanded, compact))
             .resizable(true)
             .size_range(minimum.min(ceiling)..=ceiling)
             .default_size(height.min(ceiling))
@@ -1325,7 +1321,6 @@ impl Editor {
                     self.area(ui, Area::Bottom, rs);
                 }
             });
-        self.dock_rects[Area::Bottom as usize] = Some(panel.response.rect);
     }
 
     fn dock_drop(&mut self, ui: &Ui) {
@@ -1336,12 +1331,26 @@ impl Editor {
         let Some(pointer) = ctx.pointer_hover_pos() else {
             return;
         };
-        let Some((target, preview)) = crate::dock::drop_target(&self.dock_rects, pointer) else {
+        let Some(&(area, target, bounds)) = self
+            .dock_rects
+            .iter()
+            .rev()
+            .find(|(_, _, bounds)| bounds.contains(pointer))
+        else {
             return;
         };
-        if self.state.dock.area_of(*panel) == Some(target) {
-            return;
-        }
+        let edge = target.and_then(|_| crate::dock::drop_edge(bounds, pointer));
+        let target = match (target, edge) {
+            (Some(target), Some(_)) if target == *panel => {
+                let Some(sibling) = self.state.dock.tab_neighbor(*panel) else {
+                    return;
+                };
+                Some(sibling)
+            }
+            (Some(target), None) if self.state.dock.shares_group(*panel, target) => return,
+            _ => target,
+        };
+        let preview = edge.map_or(bounds, |edge| crate::dock::edge_preview(bounds, edge));
         let color = Theme::current(ctx).state;
         let layer = egui::LayerId::new(
             egui::Order::Foreground,
@@ -1357,7 +1366,11 @@ impl Editor {
         );
         if ctx.input(|i| i.pointer.primary_released()) {
             egui::DragAndDrop::take_payload::<Panel>(ctx);
-            self.state.dock.move_panel(*panel, target);
+            match (target, edge) {
+                (Some(target), Some(edge)) => self.state.dock.split_at(*panel, target, edge),
+                (Some(target), None) => self.state.dock.tab_with(*panel, target),
+                (None, _) => self.state.dock.move_panel(*panel, area),
+            }
             ctx.request_repaint();
         }
     }
@@ -1372,16 +1385,87 @@ impl Editor {
             }
         }
         response.dnd_set_drag_payload(panel);
-        response.on_hover_text(format!("Drag to dock {}", panel.title()));
+        response.on_hover_text(format!(
+            "Drag {} to an edge to split a pane, or to its center to add a tab",
+            panel.title()
+        ));
     }
 
     fn area(&mut self, ui: &mut Ui, area: Area, rs: Option<&egui_wgpu::RenderState>) {
-        let bounds = ui.available_rect_before_wrap();
-        self.dock_rects[area as usize] = Some(bounds);
-        let tabs = self.state.dock.tabs(area).to_vec();
-        let Some(mut active) = self.state.dock.active(area) else {
+        let root = self.state.dock.root(area).clone();
+        self.dock_group(ui, area, &root, &mut Vec::new(), rs);
+    }
+
+    fn dock_group(
+        &mut self,
+        ui: &mut Ui,
+        area: Area,
+        group: &crate::dock::AreaState,
+        path: &mut Vec<usize>,
+        rs: Option<&egui_wgpu::RenderState>,
+    ) {
+        let bounds = ui.available_rect_before_wrap().intersect(ui.clip_rect());
+        if let Some(split) = &group.split {
+            if !bounds.is_positive() {
+                return;
+            }
+            ui.expand_to_include_rect(bounds);
+            let mut children = [bounds; 2];
+            let axis = usize::from(!split.horizontal);
+            let span = bounds.size()[axis];
+            let gap = 6.0_f32.min(span * 0.15);
+            let min = (64.0 / span).min(0.45);
+            let offset = bounds.min[axis];
+            let divide = offset + span * split.fraction.clamp(min, 1.0 - min);
+            children[0].max[axis] = divide - 0.5 * gap;
+            children[1].min[axis] = divide + 0.5 * gap;
+            let mut gutter = bounds;
+            gutter.min[axis] = children[0].max[axis];
+            gutter.max[axis] = children[1].min[axis];
+            let resize = ui
+                .interact(
+                    gutter,
+                    ui.make_persistent_id(("dock_split", path.as_slice())),
+                    Sense::drag(),
+                )
+                .accessible_name("Resize dock split")
+                .on_hover_and_drag_cursor(if split.horizontal {
+                    egui::CursorIcon::ResizeHorizontal
+                } else {
+                    egui::CursorIcon::ResizeVertical
+                });
+            let theme = Theme::current(ui.ctx());
+            ui.painter().rect_filled(
+                gutter,
+                0.0,
+                if resize.hovered() || resize.dragged() {
+                    theme.state
+                } else {
+                    theme.panel
+                },
+            );
+            if (resize.dragged_by(egui::PointerButton::Primary)
+                || resize.drag_stopped_by(egui::PointerButton::Primary))
+                && let Some(pointer) = resize.interact_pointer_pos()
+                && let fraction = ((pointer[axis] - offset) / span).clamp(min, 1.0 - min)
+                && (fraction - split.fraction).abs() > 0.0001
+            {
+                self.state.dock.resize(area, path, fraction);
+                ui.ctx().request_repaint();
+            }
+            for (index, rect) in children.into_iter().enumerate() {
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt(index).max_rect(rect));
+                child.set_clip_rect(rect);
+                path.push(index);
+                self.dock_group(&mut child, area, &split.children[index], path, rs);
+                path.pop();
+            }
             return;
-        };
+        }
+        let active = group.tabs.get(group.active).copied();
+        self.dock_rects.push((area, active, bounds));
+        let Some(mut active) = active else { return };
+        let tabs = &group.tabs;
         // Register the background first so controls drawn over it get the click or drag.
         let background = ui.interact(
             bounds,
@@ -1396,7 +1480,7 @@ impl Editor {
             )
         {
             ui.horizontal_wrapped(|ui| {
-                for (i, p) in tabs.iter().enumerate() {
+                for p in tabs {
                     let response = if area == Area::Bottom
                         && let Some((icon, label, hint)) = p.animation_tab()
                     {
@@ -1411,10 +1495,13 @@ impl Editor {
                             )
                             .sense(Sense::click_and_drag()),
                         )
+                        .on_hover_text(
+                            "Drag to an edge to split a pane, or to its center to add a tab",
+                        )
                     };
                     response.dnd_set_drag_payload(*p);
                     if response.clicked() {
-                        self.state.dock.set_active(area, i);
+                        self.state.dock.reveal(*p);
                         active = *p;
                     }
                 }
@@ -1563,7 +1650,8 @@ impl Editor {
         .into_iter()
         .enumerate()
         {
-            let image = ui_image(ui, icon, 18.0, ui.visuals().text_color());
+            let tint = creation_tint(ui, category, ui.visuals().text_color());
+            let image = ui_image(ui, icon, 18.0, tint);
             let button = egui::Rect::from_center_size(
                 egui::pos2(rail.center().x, rail.top() + 19.0 + row as f32 * 33.0),
                 egui::vec2(29.0, 29.0),
@@ -1626,12 +1714,13 @@ impl Editor {
     }
 
     fn creation_item(&mut self, ui: &mut Ui, label: &str, icon_id: &str, command: Cmd) {
-        let image = ui_image(
+        let tint = node_tint(
             ui,
-            icon_name(icon_id).unwrap_or("cube"),
-            16.0,
+            self.state.doc.scene().registry(),
+            icon_id,
             ui.visuals().text_color(),
         );
+        let image = ui_image(ui, icon_name(icon_id).unwrap_or("cube"), 16.0, tint);
         if ui
             .add(egui::Button::opt_image_and_text(image, Some(label.into())))
             .clicked()
@@ -1649,8 +1738,13 @@ impl Editor {
             .show(ui, |ui| {
                 for entry in entries {
                     let id = entry.args["type"].as_str().unwrap_or(entry.command);
-                    let image = icon_name(id)
-                        .and_then(|name| ui_image(ui, name, 16.0, ui.visuals().text_color()));
+                    let tint = node_tint(
+                        ui,
+                        self.state.doc.scene().registry(),
+                        id,
+                        ui.visuals().text_color(),
+                    );
+                    let image = icon_name(id).and_then(|name| ui_image(ui, name, 16.0, tint));
                     if ui
                         .add(egui::Button::opt_image_and_text(
                             image,
@@ -1726,6 +1820,9 @@ impl Editor {
         } else {
             visuals.text_color()
         };
+        let tint = command.1["type"].as_str().map_or(tint, |id| {
+            node_tint(ui, self.state.doc.scene().registry(), id, tint)
+        });
         let metrics = crate::theme::BUTTONS;
         let (size, min, location) = if rail {
             (20.0, metrics.palette, "tool rail")
@@ -3312,7 +3409,7 @@ impl Editor {
             self.coord_draft_key = key;
             self.coord_draft.clear();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.radio_value(&mut self.coord_space, Space::Local, "Local");
             ui.radio_value(&mut self.coord_space, Space::World, "World");
             if comp.is_none() {
@@ -3702,8 +3799,8 @@ impl Editor {
             .map(|node| node.type_id.clone())
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            if let Some(icon) =
-                icon_name(&type_id).and_then(|name| ui_image(ui, name, 16.0, theme.text))
+            let tint = node_tint(ui, shown.registry(), &type_id, theme.text);
+            if let Some(icon) = icon_name(&type_id).and_then(|name| ui_image(ui, name, 16.0, tint))
             {
                 ui.add(icon);
             }

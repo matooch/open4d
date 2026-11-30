@@ -261,13 +261,11 @@ impl ObjectManager {
             } else if row.dim || !row.enabled {
                 text = text.weak();
             }
-            let icon = st
-                .doc
-                .scene()
-                .node(row.id)
-                .and_then(|node| crate::icons::icon_name(&node.type_id))
-                .unwrap_or("mode_object");
-            let image = crate::icons::ui_image(ui, icon, 14.0, theme.text);
+            let scene = st.doc.scene();
+            let type_id = scene.node(row.id).map_or("", |node| node.type_id.as_str());
+            let icon = crate::icons::icon_name(type_id).unwrap_or("mode_object");
+            let tint = crate::icons::node_tint(ui, scene.registry(), type_id, theme.text);
+            let image = crate::icons::ui_image(ui, icon, 14.0, tint);
             let r = ui
                 .add(egui::Button::opt_image_and_text(image, Some(text.into())).frame(false))
                 .on_hover_text(&row.type_label)
