@@ -21,6 +21,41 @@ pub fn icon_name(id: &str) -> Option<&'static str> {
         .map(|i| table::ICON_MAP[i].1)
 }
 
+/// Creation group colors on both light and dark panels.
+pub(crate) fn creation_tint(ui: &egui::Ui, group: &str, fallback: egui::Color32) -> egui::Color32 {
+    let dark = ui.visuals().dark_mode;
+    let rgb = match (group, dark) {
+        ("Object", true) => [121, 198, 251],
+        ("Object", false) => [19, 100, 166],
+        ("Generator" | "Clone", true) => [119, 213, 151],
+        ("Generator" | "Clone", false) => [27, 113, 63],
+        ("Deformer", true) => [194, 160, 250],
+        ("Deformer", false) => [115, 67, 164],
+        _ => return fallback,
+    };
+    egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+}
+
+pub(crate) fn node_tint(
+    ui: &egui::Ui,
+    registry: &forge_core::Registry,
+    type_id: &str,
+    fallback: egui::Color32,
+) -> egui::Color32 {
+    use forge_core::Category;
+    let Some(ty) = registry.get(type_id) else {
+        return fallback;
+    };
+    let group = match (ty.menu_path.as_deref(), ty.category) {
+        (Some("Object"), Category::Generator) => "Object",
+        (_, Category::Deformer) => "Deformer",
+        (_, Category::Generator) => "Generator",
+        _ if type_id == forge_generators::POLYGON => "Object",
+        _ => return fallback,
+    };
+    creation_tint(ui, group, fallback)
+}
+
 /// The id -> glyph table, sorted by id.
 pub fn icon_map() -> &'static [(&'static str, &'static str)] {
     table::ICON_MAP
