@@ -38,7 +38,7 @@ default area Bottom). Each area holds an ordered tab list and an active index; e
 panel appears at most once in the whole dock.
 - `Dock::default()` (the layout of §11): Top [CommandBar], Left [ToolPalette], Center
   [Viewport], RightTop [ObjectTree], RightBottom [Attributes], Bottom [Timeline,
-  Coordinates]. The Script Manager
+  DopeSheet, ValueGraph, Coordinates, Materials] (owner's layout, PR #67–#69). The Script Manager
   is closed by default (`Panel::DEFAULT` lists the panels a default layout opens); the
   Window menu opens it.
 - `area_of(panel)`, `tabs(area)`, `active(area) -> Option<Panel>`.
@@ -673,6 +673,11 @@ The guide keeps at least 3:1 contrast against both `panel` and `alt` in dark, li
 high-contrast (tested), and the selection-coloured name keeps 3:1 on `selected`.
 
 ### 13.2 Selection (pure, `tree::click_selection`)
+
+Clicking an object (or a tag) in the object manager also brings the Attributes tab to the
+front of its area (`EditorState::inspect`, PR #67), so a Layers or other tab beside it is hidden
+until the user picks it again.
+
 
 Plain click selects only the row; Shift-click selects the visible rows from the anchor to
 the row (`NodeSelection::range`); Ctrl/Cmd-click toggles the row. The anchor is set by plain

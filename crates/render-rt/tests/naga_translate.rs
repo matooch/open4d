@@ -45,6 +45,38 @@ fn translate(name: &str, source: &str) {
 }
 
 #[test]
+fn bounce_spatial_reconstruction_translates_to_all_backends() {
+    translate(
+        "diffuse spatial reconstruction",
+        forge_render_rt::shader::BOUNCE_SPATIAL_WGSL,
+    );
+}
+
+#[test]
+fn ambient_spatial_reconstruction_translates_to_all_backends() {
+    translate(
+        "ambient spatial reconstruction",
+        forge_render_rt::shader::AMBIENT_SPATIAL_WGSL,
+    );
+}
+
+#[test]
+fn ambient_history_translates_to_all_backends() {
+    translate(
+        "ambient history",
+        forge_render_rt::shader::AMBIENT_HISTORY_WGSL,
+    );
+}
+
+#[test]
+fn diffuse_history_translates_to_all_backends() {
+    translate(
+        "diffuse history",
+        forge_render_rt::shader::DIFFUSE_HISTORY_WGSL,
+    );
+}
+
+#[test]
 fn hardware_ray_queries_translate_to_all_backends() {
     translate("hardware ray queries", forge_render_rt::ray::HARDWARE_WGSL);
 }
@@ -180,6 +212,15 @@ fn raw_diffuse_transport_translates_without_environment_binding() {
     check_raw_bounce_translation(
         forge_render_rt::shader::diffuse_wgsl,
         "diffuse_signal",
+        false,
+    );
+}
+
+#[test]
+fn reduced_diffuse_transport_translates_without_environment_binding() {
+    check_raw_bounce_translation(
+        forge_render_rt::shader::reduced_diffuse_wgsl,
+        "reduced_diffuse_signal",
         false,
     );
 }

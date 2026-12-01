@@ -364,6 +364,8 @@ fn toggling_view_hides_the_object_and_the_object_manager_shows_the_colour() {
     let l = st(&h).doc.scene().layers().iter().next().unwrap().id;
     h.get_by_label("Charlie").click();
     h.run();
+    // selecting in the object manager brings Attributes forward (UI.md §13); back to Layers
+    click(&mut h, "Layers");
     click(&mut h, "Layer Layer 1");
     click(&mut h, "Assign selection");
     assert_eq!(
@@ -477,6 +479,8 @@ fn delete_merge_assign_and_remove_buttons_with_undo() {
     h.get_by_label("Bravo")
         .click_modifiers(egui::Modifiers::COMMAND);
     h.run();
+    // selecting in the object manager brings Attributes forward (UI.md §13); back to Layers
+    click(&mut h, "Layers");
     click(&mut h, "Layer Layer 1");
     let n = steps(&h);
     click(&mut h, "Assign selection");
@@ -490,6 +494,7 @@ fn delete_merge_assign_and_remove_buttons_with_undo() {
     // C to layer 2 through the same buttons
     h.get_by_label("Charlie").click();
     h.run();
+    click(&mut h, "Layers");
     click(&mut h, "Layer Layer 2");
     click(&mut h, "Assign selection");
     assert_eq!(layers::layer_id(st(&h).doc.scene(), c), Some(l2));
@@ -510,6 +515,7 @@ fn delete_merge_assign_and_remove_buttons_with_undo() {
     // remove C from its layer
     h.get_by_label("Charlie").click();
     h.run();
+    click(&mut h, "Layers");
     click(&mut h, "Remove from layer");
     assert_eq!(layers::layer_id(st(&h).doc.scene(), c), None);
     undo(&mut h);

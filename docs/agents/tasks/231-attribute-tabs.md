@@ -46,3 +46,4 @@ all its params in one group, so the user sees one flat list.
 5. Fill in the Report below and set the Status line to `done`, or `blocked` with the reason.
 
 ## Report (implementer fills in)
+- Owner PR #67 (2026-11-27) added tab heuristics (Basic, Transform, the type's groups, Effectors, User Data). Left: the observed tab names and orders for the 18 types in GUI-SESSIONS.md G1 item 3 and G4 (Basic, Coord., Object, Phong, …), and O64 for the rest.

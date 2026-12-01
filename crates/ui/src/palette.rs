@@ -925,9 +925,12 @@ mod tests {
     fn forms_are_generated_from_the_schema() {
         let r = registry();
         let f = fields_of(&r, "object.create");
-        assert_eq!(f.len(), 1);
-        assert_eq!((f[0].name.as_str(), f[0].required), ("type", true));
-        assert_eq!(f[0].kind, FieldKind::Text);
+        assert_eq!(f.len(), 2, "type and the optional light_type");
+        let ty = f.iter().find(|f| f.name == "type").unwrap();
+        assert!(ty.required);
+        assert_eq!(ty.kind, FieldKind::Text);
+        let light = f.iter().find(|f| f.name == "light_type").unwrap();
+        assert!(!light.required);
         // an enum (through $ref) is a choice
         let f = fields_of(&r, "view.shading");
         let mode = f.iter().find(|f| f.name == "mode").unwrap();

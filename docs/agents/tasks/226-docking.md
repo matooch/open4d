@@ -27,3 +27,4 @@ Sources: owner notes N1–N8 and GUI sessions G1/G2/G5 in [../../parity/GUI-SESS
 5. Fill in the Report below and set the Status line to `done`, or `blocked` with the reason.
 
 ## Report (implementer fills in)
+- Owner PR #67 (2026-11-27) added a resizable dock with a split area under Attributes; the branch `ui/split-docking-and-tool-rail` continues with split docking. Left: dragging tabs between areas, floating, saved layouts (§2), once that branch lands.

@@ -4,8 +4,10 @@ use bytemuck::{Pod, Zeroable};
 use forge_render_api::{Lighting, RenderError, RenderSettings, Snapshot};
 use forge_render_cpu::lights::PLight;
 
-use super::direct_shadow::{RawSignalBindings, RawSignalProgram, SignalFrameLayout, upload_lights};
-use super::{Bounce, PrimaryInput};
+use super::direct_shadow::{
+    RawSignalBindings, RawSignalProgram, SignalFrameLayout, read_encoded, upload_lights,
+};
+use super::{Bounce, bounce_spatial::BounceSpatialPass};
 use crate::ray::{BackendKind, InlineScene};
 
 #[repr(C)]
@@ -26,7 +28,42 @@ struct ReflectionFrame {
     _padding: [u32; 3],
 }
 
-pub(super) struct ReflectionProgram(RawSignalProgram, Bounce);
+pub(super) struct ReflectionProgram(RawSignalProgram, BounceEntry);
+
+#[derive(Clone, Copy)]
+pub(super) enum BounceEntry {
+    Reflection,
+    Diffuse { reduced: bool },
+}
+
+impl BounceEntry {
+    pub fn live(bounce: Bounce) -> Self {
+        match bounce {
+            Bounce::Reflection => Self::Reflection,
+            Bounce::Diffuse => Self::Diffuse { reduced: false },
+        }
+    }
+
+    pub fn source(self, backend: BackendKind, materials: &str) -> String {
+        match self {
+            Self::Reflection => crate::shader::reflection_source(backend, materials),
+            Self::Diffuse { reduced: false } => crate::shader::diffuse_source(backend, materials),
+            Self::Diffuse { reduced: true } => {
+                crate::shader::reduced_diffuse_source(backend, materials)
+            }
+        }
+    }
+
+    pub(super) fn dispatch(self) -> (&'static str, SignalFrameLayout) {
+        match self {
+            Self::Reflection => ("reflection_signal", SignalFrameLayout::Reflection),
+            Self::Diffuse { reduced: false } => ("diffuse_signal", SignalFrameLayout::Diffuse),
+            Self::Diffuse { reduced: true } => {
+                ("reduced_diffuse_signal", SignalFrameLayout::ReducedDiffuse)
+            }
+        }
+    }
+}
 
 pub(super) struct ReflectionBindings<'a> {
     pub scene: InlineScene<'a>,
@@ -40,19 +77,21 @@ pub(super) struct ReflectionBindings<'a> {
 pub(super) struct ReflectionInput<'a> {
     pub snapshot: &'a Snapshot,
     pub settings: &'a RenderSettings,
-    pub input: PrimaryInput<'a>,
+    pub jitter: [f32; 2],
+    pub epsilon: f64,
     pub scale: f64,
     pub history: u32,
 }
 
 impl ReflectionProgram {
+    #[cfg(test)]
     pub fn new(
         device: &wgpu::Device,
         kind: BackendKind,
         source: String,
         bitmap_count: usize,
     ) -> Self {
-        Self::for_bounce(device, kind, source, bitmap_count, Bounce::Reflection)
+        Self::for_entry(device, kind, source, bitmap_count, BounceEntry::Reflection)
     }
 
     #[cfg(test)]
@@ -62,23 +101,42 @@ impl ReflectionProgram {
         source: String,
         bitmap_count: usize,
     ) -> Self {
-        Self::for_bounce(device, kind, source, bitmap_count, Bounce::Diffuse)
+        Self::for_entry(
+            device,
+            kind,
+            source,
+            bitmap_count,
+            BounceEntry::Diffuse { reduced: false },
+        )
     }
 
-    fn for_bounce(
+    #[cfg(test)]
+    pub fn new_reduced_diffuse(
         device: &wgpu::Device,
         kind: BackendKind,
         source: String,
         bitmap_count: usize,
-        bounce: Bounce,
     ) -> Self {
-        let (entry, layout) = match bounce {
-            Bounce::Reflection => ("reflection_signal", SignalFrameLayout::Reflection),
-            Bounce::Diffuse => ("diffuse_signal", SignalFrameLayout::Diffuse),
-        };
+        Self::for_entry(
+            device,
+            kind,
+            source,
+            bitmap_count,
+            BounceEntry::Diffuse { reduced: true },
+        )
+    }
+
+    pub fn for_entry(
+        device: &wgpu::Device,
+        kind: BackendKind,
+        source: String,
+        bitmap_count: usize,
+        entry: BounceEntry,
+    ) -> Self {
+        let (symbol, layout) = entry.dispatch();
         Self(
-            RawSignalProgram::new(device, kind, source, bitmap_count, entry, layout),
-            bounce,
+            RawSignalProgram::new(device, kind, source, bitmap_count, symbol, layout),
+            entry,
         )
     }
 
@@ -89,16 +147,50 @@ impl ReflectionProgram {
 
     pub fn read(
         &self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        bindings: ReflectionBindings<'_>,
+        input: ReflectionInput<'_>,
+    ) -> Result<Vec<[f32; 4]>, RenderError> {
+        self.read_signal(gpu, bindings, input, None)
+    }
+
+    pub fn read_spatial(
+        &self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        bindings: ReflectionBindings<'_>,
+        input: ReflectionInput<'_>,
+        spatial: BounceSpatialPass<'_>,
+    ) -> Result<Vec<[f32; 4]>, RenderError> {
+        self.read_signal(gpu, bindings, input, Some(spatial))
+    }
+
+    fn read_signal(
+        &self,
+        gpu: (&wgpu::Device, &wgpu::Queue),
+        bindings: ReflectionBindings<'_>,
+        frame: ReflectionInput<'_>,
+        spatial: Option<BounceSpatialPass<'_>>,
+    ) -> Result<Vec<[f32; 4]>, RenderError> {
+        let mut encoder = gpu.0.create_command_encoder(&Default::default());
+        let output = self.encode(gpu, &mut encoder, bindings, frame, spatial)?;
+        read_encoded(gpu, encoder, &output)
+    }
+
+    pub fn encode(
+        &self,
         (device, queue): (&wgpu::Device, &wgpu::Queue),
+        encoder: &mut wgpu::CommandEncoder,
         bindings: ReflectionBindings<'_>,
         ReflectionInput {
             snapshot,
             settings,
-            input,
+            jitter,
+            epsilon,
             scale,
             history,
         }: ReflectionInput<'_>,
-    ) -> Result<Vec<[f32; 4]>, RenderError> {
+        spatial: Option<BounceSpatialPass<'_>>,
+    ) -> Result<wgpu::Buffer, RenderError> {
         let (f, [x, y]) = snapshot
             .camera
             .pixel_frame(settings.width, settings.height)
@@ -108,25 +200,26 @@ impl ReflectionProgram {
         let mut frame = ReflectionFrame {
             camera: [u, v, w],
             film_scale: [f as f32, x as f32, y as f32, scale as f32],
-            jitter: input.jitter,
+            jitter,
             seed: [settings.seed as u32, (settings.seed >> 32) as u32],
             history,
             instance_count: snapshot.instances.len() as u32,
-            epsilon: input.epsilon as f32,
+            epsilon: epsilon as f32,
             light_count: bindings.lights.len() as u32,
             ..ReflectionFrame::zeroed()
         };
         let environment = match self.1 {
-            Bounce::Reflection => Some(reflection_environment(
+            BounceEntry::Reflection => Some(reflection_environment(
                 device,
                 queue,
                 &snapshot.environment.lighting,
                 &mut frame,
             )?),
-            Bounce::Diffuse => None,
+            BounceEntry::Diffuse { .. } => None,
         };
-        self.0.read(
-            (device, queue),
+        self.0.encode(
+            device,
+            encoder,
             RawSignalBindings {
                 scene: bindings.scene,
                 primary: bindings.primary,
@@ -134,6 +227,7 @@ impl ReflectionProgram {
                 bitmaps: bindings.bitmaps,
                 lights: &lights,
                 environment: environment.as_ref(),
+                spatial,
             },
             settings,
             &frame,

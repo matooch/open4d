@@ -28,6 +28,7 @@ pub const FS_COMMANDS: &[&str] = &[
     "browser.delete_preset",
     "browser.open_recent",
     "browser.clear_recent",
+    "browser.import_material",
 ];
 
 /// Decode limits the image targets use: bounded memory for honest readers.

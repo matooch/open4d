@@ -4,7 +4,7 @@ One page to check where the project stands. The planner updates it after every m
 Details live in the files linked at the bottom; when this page and those files disagree, the
 linked files win.
 
-**Last updated:** 2026-11-27, after 234 (mint state, amber selection, outline), 233 (the owner's GUI session applied), 046 (Null display), the run 10 checkpoint of 214 (Tier 1 at 100 fps) and the new area P (behaviours, live input, play mode; briefs 215–222).
+**Last updated:** 2026-12-01, after the owner's PRs #67–#69 (icon toolbar and tool rail, resizable dock, tabbed attributes, render and material workflows, material and scene libraries, viewport render settings), the fix for main's CI after them, and Hermes's 214 checkpoint (Tier 2 at 10.7 fps).
 
 ## At a glance
 
@@ -15,7 +15,7 @@ linked files win.
 | Tests in the gate | 2,500 passing, 0 failing (Linux, macOS, Windows CI) |
 | Acceptance scenarios | S1–S9 pass (S6 with own-design Pose Morph, parity-pending) · S10: Tier 1 meets 60 fps, Tier 2 open (214) · S11 new (area P) |
 | Release | No release cut yet (v1.0 checklist is brief 185, last) |
-| Next | Implementer run 10 continues 214, then 213, then area P (215–222) |
+| Next | Hermes continues 214 (Tier 2 bounce transport), then 213, the rest of the UI round (226–228, 231 remainders) and area P (215–222) |
 
 ## Acceptance scenarios (the "is it usable" test)
 
@@ -33,7 +33,7 @@ all three OS. Definitions: [roadmap/README.md](roadmap/README.md).
 | S7 | Animation polish: dope sheet, broken/weighted tangents, easing, loop | ✅ passes | – |
 | S8 | Look-dev: area light, DOF camera, node material, CPU render + AOVs | ✅ passes (146) | Cross-OS reference check confirmed by CI |
 | S9 | Import FBX / glTF / Alembic from the reference app, matches | ✅ passes (171): 6 cases × FBX, GLB, Alembic, STL through the CLI | glTF skinned-arm poses at f15/f30 pinned KNOWN_MISMATCH (≤ 5e-4) |
-| S10 | 1 M polygons + 10 k clones, ≥ 20 fps, 30-min fuzz without crash | 🔴 measured (204): M5 Pro Tier 1 0.86 fps, Tier 2 0.21 fps | Brief 214 (persistent GPU scene, RT effect budgets); RTX 3090 run |
+| S10 | 1 M polygons + 10 k clones, ≥ 20 fps, 30-min fuzz without crash | 🟡 Tier 1 100 fps (target 60, met); Tier 2 10.7 fps (target 30) on the M5 Pro (214) | 214 continues (bounce transport); RTX 3090 run |
 | S11 | Behaviours: Luau-built cloner with a stateful behaviour, gamepad + MIDI (injected), live play, recorded, rendered byte-identically, scrubbed | ⚪ not started | Briefs 215–222 (area P, D21) |
 
 ## Areas
@@ -51,11 +51,11 @@ all three OS. Definitions: [roadmap/README.md](roadmap/README.md).
 | I · Dynamics and particles | 8 / 8 | Parity-pending: particles, forces and their point-source use (own design D20, O40; statistical tests) |
 | J · Materials, shaders, UVs | 13 / 13 | Hands-on checks in GUI session G7 |
 | K · Rendering and viewport | 11 / 12 | 142 GPU path tracer (queued) |
-| L · UI and UX | 23 / 26 | Owner's first hands-on use (2026-11-26, D22): 223 nav 1/2/3 + E/R/T, 224 keyframe toggle, 232 keyframe drafts from the gizmo, Coordinates and inspector shown in the viewport (owner note N10; the frame-change and selection discard rules parity-pending G5), 225 one mode UI and 229 object manager cues are done (owner's feel check on the Mac pending; placements and numbers parity-pending G1/G2/G5); 233 applied the owner's Cowork session (observed key map with two-key sequences, 20 px object rows with boxed plus/minus, stacked visibility dots, four key diamond states, chevron number fields, Shift-click tab stacking, 1920 x 1080 window metrics; sequence timing, drop markers and scrub modifiers stay parity-pending); 234 gave the theme colour roles (mint for the active tool, mode and playhead, amber for selection everywhere with an amber outline on selected objects in the viewport, red for recording and errors; owner's Mac check of the look pending); open: 226 docking, 227 icons and reference layout, 228 clone toolset at top level, 230 script lookup, 231 settings in tabs (waits on observation O64). GUI sessions G1/G2 give the exact layout |
+| L · UI and UX | 23 / 26 | Owner's first hands-on use (2026-11-26, D22): 223 nav 1/2/3 + E/R/T, 224 keyframe toggle, 232 keyframe drafts from the gizmo, Coordinates and inspector shown in the viewport (owner note N10; the frame-change and selection discard rules parity-pending G5), 225 one mode UI and 229 object manager cues are done (owner's feel check on the Mac pending; placements and numbers parity-pending G1/G2/G5); 233 applied the owner's Cowork session (observed key map with two-key sequences, 20 px object rows with boxed plus/minus, stacked visibility dots, four key diamond states, chevron number fields, Shift-click tab stacking, 1920 x 1080 window metrics; sequence timing, drop markers and scrub modifiers stay parity-pending); 234 gave the theme colour roles (mint for the active tool, mode and playhead, amber for selection everywhere with an amber outline on selected objects in the viewport, red for recording and errors; owner's Mac check of the look pending); owner's PRs #67–#69 delivered parts of 226 (resizable dock), 227 (icon toolbar, 43 px icon rail), 228 (one-click Cloner) and 231 (tab heuristics); left: free docking (branch `ui/split-docking-and-tool-rail`), menus from the G10 table and the object palette strip, the palette's clone-toolset group, the observed tab names; 230 script lookup. GUI sessions G1/G2 give the exact layout |
 | M · File exchange | 12 / 12 | Done: S9 passes (171). Open: glTF skin-pose KNOWN_MISMATCH, PLY/USD/morph not observed |
 | N · Platform, packaging, docs | 13 / 14 | 185 v1.0 release checklist (last) |
 | P · Behaviours, live input, play mode (Luau, Rust; D21) | 0 / 8 | Briefs 215–222 queued after 213: Luau runtime and builder scripts, behaviour tag with start/update and a per-frame cache, inputs (keyboard, gamepad, MIDI, OSC) through named actions, input tracks, play mode, bulk clone API, Rust behaviours, `forge play` and S11 |
-| R · Real-time GPU renderer | 13 / 16 | All three tiers built: raster + post (198, 199), hybrid RT (201), real-time path tracing (202), RT on Metal (211) and Vulkan (212, matches compute on lavapipe; RTX 3090 run pending), cross-tier tests (203), S10 benchmark (204). **214 performance in progress** (S10 on M5 Pro: Tier 1 now 100 fps, target 60, met; Tier 2 0.77 fps of 30, diffuse GI 1,141 ms is next), 213 Tier 1/2 quality gaps (mat-glossy), 210 DX12 shadows |
+| R · Real-time GPU renderer | 13 / 16 | All three tiers built: raster + post (198, 199), hybrid RT (201), real-time path tracing (202), RT on Metal (211) and Vulkan (212, matches compute on lavapipe; RTX 3090 run pending), cross-tier tests (203), S10 benchmark (204). **214 performance in progress** (S10 on M5 Pro: Tier 1 100 fps, target 60, met; Tier 2 10.7 fps of 30, after diffuse GI, reflections, shadows and AO moved to the GPU with GPU-resident history; bounce transport is the largest cost now; grazing secondary rays offset by position magnitude), 213 Tier 1/2 quality gaps (mat-glossy), 210 DX12 shadows |
 
 ## Next implementer run (run 10)
 

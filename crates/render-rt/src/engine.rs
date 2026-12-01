@@ -1,5 +1,6 @@
 //! The raster engine: resources, passes, readback and outputs (docs/specs/RENDER.md R21).
 
+use std::cell::{Cell, OnceCell};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -18,7 +19,10 @@ use wgpu::util::DeviceExt;
 
 use crate::frame;
 use crate::framegraph::FrameGraph;
-use crate::hybrid::{AmbientGpu, Bounce, HybridView, MaterialGpu, PrimaryInput};
+use crate::hybrid::{
+    AmbientGpu, AmbientSignal, BounceSignal, HybridView, MaterialGpu, PrimaryPixels, PrimarySource,
+    ShadowSignal,
+};
 use crate::ray::BackendKind;
 use crate::shadow::{self, ATLAS_X, ATLAS_Y, ShadowPlan, TILE_PX};
 
@@ -114,6 +118,16 @@ struct Profile {
     passes: Vec<PassTiming>,
 }
 
+impl Profile {
+    fn record(&mut self, name: &'static str, elapsed: Duration) {
+        if let Some(pass) = self.passes.iter_mut().find(|pass| pass.name == name) {
+            pass.elapsed += elapsed;
+        } else {
+            self.passes.push(PassTiming { name, elapsed });
+        }
+    }
+}
+
 fn wait_for_gpu(device: &wgpu::Device) -> Result<(), RenderError> {
     device
         .poll(wgpu::PollType::wait_indefinitely())
@@ -131,11 +145,7 @@ fn finish_phase(
         wait_for_gpu(device)?;
         let now = Instant::now();
         let elapsed = now - profile.start;
-        if let Some(pass) = profile.passes.iter_mut().find(|pass| pass.name == name) {
-            pass.elapsed += elapsed;
-        } else {
-            profile.passes.push(PassTiming { name, elapsed });
-        }
+        profile.record(name, elapsed);
         profile.start = now;
     }
     Ok(())
@@ -343,10 +353,10 @@ impl RtEngine {
         &self,
         w: u32,
         h: u32,
-        shadows: &[[f32; 8]],
-        ao: &[f32],
-        reflections: &[[f32; 4]],
-        gi: &[[f32; 4]],
+        shadows: &ShadowSignal,
+        ao: &AmbientSignal,
+        reflections: &BounceSignal,
+        gi: &BounceSignal,
     ) -> wgpu::TextureView {
         let layer_count = 2 * u32::from(!shadows.is_empty())
             + u32::from(!ao.is_empty())
@@ -389,41 +399,61 @@ impl RtEngine {
                 },
             );
         };
-        if ao_only {
-            write_layer(0, bytemuck::cast_slice(ao), 4);
-            return lighting_source_view(&texture);
-        }
-        let shadow_layers = if shadows.is_empty() { 0 } else { 2 };
-        for layer in 0..shadow_layers {
-            let start = layer * 4;
-            let pixels: Vec<[f32; 4]> = shadows
-                .iter()
-                .map(|p| p[start..][..4].try_into().expect("four layer channels"))
-                .collect();
-            write_layer(layer as u32, bytemuck::cast_slice(&pixels), 16);
+        let mut encoder = None;
+        let copy_encoder = || self.device.create_command_encoder(&Default::default());
+        let shadow_layers = 2 * u32::from(!shadows.is_empty());
+        match shadows {
+            ShadowSignal::Cpu(shadows) => {
+                for layer in 0..shadow_layers {
+                    let start = layer as usize * 4;
+                    let pixels: Vec<[f32; 4]> = shadows
+                        .iter()
+                        .map(|p| p[start..][..4].try_into().expect("four layer channels"))
+                        .collect();
+                    write_layer(layer, bytemuck::cast_slice(&pixels), 16);
+                }
+            }
+            ShadowSignal::Gpu(mean) => {
+                let encoder = encoder.get_or_insert_with(copy_encoder);
+                mean.copy_plane_to_layer(encoder, &texture, 0, 0);
+                mean.copy_plane_to_layer(encoder, &texture, 1, 1);
+            }
         }
         if !ao.is_empty() {
-            write_layer(
-                shadow_layers as u32,
-                bytemuck::cast_slice(&ao.iter().map(|&a| [a, 0.0, 0.0, 0.0]).collect::<Vec<_>>()),
-                16,
-            );
+            match ao {
+                AmbientSignal::Cpu(pixels) if ao_only => {
+                    write_layer(0, bytemuck::cast_slice(pixels), 4);
+                }
+                AmbientSignal::Cpu(pixels) => {
+                    let pixels: Vec<_> = pixels.iter().map(|&a| [a, 0.0, 0.0, 0.0]).collect();
+                    write_layer(shadow_layers, bytemuck::cast_slice(&pixels), 16);
+                }
+                AmbientSignal::Gpu(output) => {
+                    output.copy_to_layer(
+                        encoder.get_or_insert_with(copy_encoder),
+                        &texture,
+                        shadow_layers,
+                    );
+                }
+            }
         }
-        if !reflections.is_empty() {
-            write_layer(
-                shadow_layers as u32 + u32::from(!ao.is_empty()),
-                bytemuck::cast_slice(reflections),
-                16,
-            );
+        let first_bounce_layer = shadow_layers + u32::from(!ao.is_empty());
+        for (offset, signal) in [reflections, gi]
+            .into_iter()
+            .filter(|signal| !signal.is_empty())
+            .enumerate()
+        {
+            let layer = first_bounce_layer + offset as u32;
+            match signal {
+                BounceSignal::Cpu(pixels) => write_layer(layer, bytemuck::cast_slice(pixels), 16),
+                BounceSignal::Gpu(mean) => {
+                    let encoder = encoder.get_or_insert_with(copy_encoder);
+                    mean.copy_to_layer(encoder, &texture, layer);
+                }
+            }
         }
-        if !gi.is_empty() {
-            write_layer(
-                shadow_layers as u32
-                    + u32::from(!ao.is_empty())
-                    + u32::from(!reflections.is_empty()),
-                bytemuck::cast_slice(gi),
-                16,
-            );
+        if let Some(encoder) = encoder {
+            self.queue.submit([encoder.finish()]);
         }
         lighting_source_view(&texture)
     }
@@ -1538,20 +1568,39 @@ impl RtEngine {
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
-        let mut primary = None;
+        let primary = OnceCell::new();
         let mut used_backend = None;
         let hybrid_view = if rt_ao || rt_shadows || rt_reflections || rt_gi {
             let mut view = self.hybrid.lock().unwrap_or_else(|e| e.into_inner());
             let signals = view
                 .prepare(snapshot, settings, device, queue)
                 .and_then(|()| {
-                    let g = self.read_rgba(&[&targets.g[0], &targets.g[1]], w, h)?;
-                    finish_phase(profile, device, "hybrid-primary")?;
-                    let input = PrimaryInput {
-                        positions: &g[0],
-                        normals: &g[1],
+                    let profiled = profile.is_some();
+                    let read_time = Cell::new(None);
+                    let read_primary = || {
+                        let g = if let Some(g) = primary.get() {
+                            g
+                        } else {
+                            let start = profiled.then(Instant::now);
+                            let g = self.read_rgba(&[&targets.g[0], &targets.g[1]], w, h)?;
+                            read_time.set(start.map(|start| start.elapsed()));
+                            primary.get_or_init(|| g)
+                        };
+                        Ok([g[0].as_slice(), g[1].as_slice()])
+                    };
+                    let mut finish_effect = |name| {
+                        if let Some(elapsed) = read_time.take()
+                            && let Some(profile) = profile.as_mut()
+                        {
+                            profile.record("hybrid-primary", elapsed);
+                            profile.start += elapsed;
+                        }
+                        finish_phase(profile, device, name)
+                    };
+                    let input = PrimarySource {
                         jitter,
                         epsilon: packed.scale.max(1e-6) * 1e-6,
+                        pixels: PrimaryPixels::Lazy(&read_primary),
                     };
                     let primary_gpu = AmbientGpu {
                         device,
@@ -1563,14 +1612,6 @@ impl RtEngine {
                         materials: &program.source[..material_source_len],
                         bitmaps: &bitmap_views,
                     };
-                    let ao = if rt_ao {
-                        let result =
-                            view.ambient_visibility(settings, input, control, Some(primary_gpu))?;
-                        finish_phase(profile, device, "rt-ao")?;
-                        result
-                    } else {
-                        Vec::new()
-                    };
                     let shadows = if rt_shadows {
                         let result = view.direct_shadows(
                             snapshot,
@@ -1579,40 +1620,51 @@ impl RtEngine {
                             control,
                             Some(material_gpu),
                         )?;
-                        finish_phase(profile, device, "rt-shadows")?;
+                        finish_effect("rt-shadows")?;
                         result
                     } else {
-                        Vec::new()
+                        ShadowSignal::Cpu(Vec::new())
                     };
                     let reflections = if rt_reflections {
-                        let result = view.indirect(
-                            Bounce::Reflection,
+                        let result = view.reflections(
                             snapshot,
                             settings,
                             input,
                             control,
                             Some(material_gpu),
                         )?;
-                        finish_phase(profile, device, "rt-reflections")?;
+                        finish_effect("rt-reflections")?;
                         result
                     } else {
-                        Vec::new()
+                        BounceSignal::Cpu(Vec::new())
                     };
                     let gi = if rt_gi {
-                        let result = view.indirect(
-                            Bounce::Diffuse,
-                            snapshot,
+                        let result =
+                            view.diffuse(snapshot, settings, input, control, Some(material_gpu))?;
+                        finish_effect("rt-gi")?;
+                        result
+                    } else {
+                        BounceSignal::Cpu(Vec::new())
+                    };
+                    let ao = if rt_ao {
+                        let format =
+                            if shadows.is_empty() && reflections.is_empty() && gi.is_empty() {
+                                wgpu::TextureFormat::R32Float
+                            } else {
+                                wgpu::TextureFormat::Rgba32Float
+                            };
+                        let result = view.ambient_visibility(
                             settings,
                             input,
                             control,
-                            None,
+                            Some(primary_gpu),
+                            format,
                         )?;
-                        finish_phase(profile, device, "rt-gi")?;
+                        finish_effect("rt-ao")?;
                         result
                     } else {
-                        Vec::new()
+                        AmbientSignal::Cpu(Vec::new())
                     };
-                    primary = Some(g);
                     Ok((shadows, ao, reflections, gi))
                 });
             match signals {
@@ -1629,7 +1681,13 @@ impl RtEngine {
                     values[frame::RT_GI_ON] = u32::from(!gi.is_empty()) as f32;
                     queue.write_buffer(&frame_buf, 0, &frame_bytes(&values));
                     let texture = self.upload_hybrid(w, h, &shadows, &ao, &reflections, &gi);
-                    if profile.is_some() {
+                    if profile.is_some()
+                        && !matches!(shadows, ShadowSignal::Gpu(_))
+                        && !matches!(ao, AmbientSignal::Gpu(_))
+                        && ![&reflections, &gi]
+                            .into_iter()
+                            .any(|signal| matches!(signal, BounceSignal::Gpu(_)))
+                    {
                         queue.submit([]);
                     }
                     finish_phase(profile, device, "hybrid-upload")?;
@@ -1748,6 +1806,7 @@ impl RtEngine {
         }
 
         use OutputAttachment::*;
+        let primary = primary.into_inner();
         let order = output_attachments(&settings.aovs, primary.is_some());
         let textures: Vec<_> = order
             .iter()

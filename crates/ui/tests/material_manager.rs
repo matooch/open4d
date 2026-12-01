@@ -203,6 +203,13 @@ fn double_click_opens_the_material_editor_without_changing_object_selection() {
         h.ctx
             .options_mut(|o| o.input_options.max_double_click_delay = 2.0);
         h.run();
+        // The material thumbnails render on a background thread and replace the colour
+        // swatch when they arrive; let them land before the gesture so the clicked widgets
+        // stay the same across both clicks (otherwise the double-click races the thread).
+        for _ in 0..100 {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            h.run();
+        }
         let pos = h.get_by_label(name).rect().center();
         h.hover_at(pos);
         h.run();

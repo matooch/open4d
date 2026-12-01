@@ -2,7 +2,7 @@
 
 # Command reference
 
-212 commands. Every user action is a command: the menus, the CLI (`forge cmd`), RPC (`command.run`), MCP (one tool per command, name with `.` replaced by `_`) and scripts (`run(id, #{...})`) all run the same handlers. Angles are degrees, percentages as shown, node ids are integers.
+215 commands. Every user action is a command: the menus, the CLI (`forge cmd`), RPC (`command.run`), MCP (one tool per command, name with `.` replaced by `_`) and scripts (`run(id, #{...})`) all run the same handlers. Angles are degrees, percentages as shown, node ids are integers.
 
 | Id | Label | Undoable | MCP tool |
 |---|---|---|---|
@@ -165,6 +165,8 @@
 | [`io.formats`](#ioformats) | Exchange Formats | no | `io_formats` |
 | [`file.import_dialog`](#fileimport_dialog) | Import... | no | `file_import_dialog` |
 | [`file.export_dialog`](#fileexport_dialog) | Export... | no | `file_export_dialog` |
+| [`browser.import_material`](#browserimport_material) | Import Material Preset | yes | `browser_import_material` |
+| [`browser.open_sample`](#browseropen_sample) | Open Sample Scene | no | `browser_open_sample` |
 | [`browser.list`](#browserlist) | List Presets | no | `browser_list` |
 | [`browser.load`](#browserload) | Load Preset | yes | `browser_load` |
 | [`browser.save_preset`](#browsersave_preset) | Save Preset | no | `browser_save_preset` |
@@ -207,6 +209,7 @@
 | [`restriction.set`](#restrictionset) | Restrict Deformer | yes | `restriction_set` |
 | [`user_data.add`](#user_dataadd) | Add User Data | yes | `user_data_add` |
 | [`material.create`](#materialcreate) | Create Material | yes | `material_create` |
+| [`material.convert_to_node`](#materialconvert_to_node) | Convert to Node Material | yes | `material_convert_to_node` |
 | [`material.set_graph`](#materialset_graph) | Edit Material Graph | yes | `material_set_graph` |
 | [`material.delete`](#materialdelete) | Delete Material | yes | `material_delete` |
 | [`material.assign`](#materialassign) | Assign Material | yes | `material_assign` |
@@ -228,6 +231,7 @@ Create. One undo step.
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `type` | string | yes | Node type id, e.g. `forge.cube`. |
+| `light_type` | string or null | no | Initial Type for a light, such as `spot` or `area`. |
 
 Example: `forge cmd scene.forge object.create --args '{"type":"forge.cube"}'`
 
@@ -2158,6 +2162,26 @@ Example: `forge cmd scene.forge io.formats --args '{}'`
 
 ## `browser`
 
+### `browser.import_material`
+
+Import Material Preset. One undo step.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `path` | string | yes |  |
+
+Example: `forge cmd scene.forge browser.import_material --args '{"path":"material.forge"}'`
+
+### `browser.open_sample`
+
+Open Sample Scene. Not an undoable edit.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `id` | string | yes |  |
+
+Example: `forge cmd scene.forge browser.open_sample --args '{"id":"softbox-studio"}'`
+
 ### `browser.list`
 
 List Presets. Not an undoable edit.
@@ -2619,9 +2643,20 @@ Create Material. One undo step.
 |---|---|---|---|
 | `index` | integer or null | no | Position in the material list (default: the end). |
 | `name` | string or null | no |  |
+| `params` | object or null | no |  |
 | `type` | string or null | no | Material type (default `forge.material.standard`). |
 
 Example: `forge cmd scene.forge material.create --args '{}'`
+
+### `material.convert_to_node`
+
+Convert to Node Material. One undo step.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `material` | integer | yes |  |
+
+Example: `forge cmd scene.forge material.convert_to_node --args '{"material":1}'`
 
 ### `material.set_graph`
 
@@ -2653,7 +2688,7 @@ Assign Material. One undo step.
 |---|---|---|---|
 | `material` | integer | yes |  |
 | `nodes` | array of integer or null | no | Objects (default: the selection). |
-| `projection` | string or null | no | Projection of the new tags (a texture tag `projection` id). |
+| `projection` | string or null | no | Projection of the new tags (a texture tag `projection` id, defaults to UVW mapping). |
 
 Example: `forge cmd scene.forge material.assign --args '{"material":1}'`
 
