@@ -73,11 +73,20 @@ fn gpu_raw_direct_shadows_match_batched_reference() {
         positions[i] = position;
         normals[i] = [0., 0., 1., 1.];
     }
+    normals[31] = [0., 0., 1., 0.];
     let input = PrimaryInput {
         positions: &positions,
         normals: &normals,
         epsilon: 1e-5,
         jitter: [-0.375, 0.25],
+    };
+    // Covered, compatible guide with an invalid receiver key: raw black.
+    // The batched raw reference expects valid keys for all covered pixels.
+    let mut spatial_positions = positions;
+    spatial_positions[31] = [0.11, 0.25, 0., 1.];
+    let guide = PrimaryInput {
+        positions: &spatial_positions,
+        ..input
     };
     for request in [crate::request_default_device, crate::request_rt_device] {
         let (device, queue) = match request() {
@@ -95,8 +104,8 @@ fn gpu_raw_direct_shadows_match_batched_reference() {
         backend.update_scene(&snapshot).unwrap();
         let geometry = PrimaryGeometry::new(&snapshot).unwrap();
         let attrs = crate::path_trace::attributes(&device, &snapshot, &geometry.scene).unwrap();
-        let views =
-            [positions, normals].map(|data| texture_view(&device, &queue, &settings, &data));
+        let views = [spatial_positions, normals]
+            .map(|data| texture_view(&device, &queue, &settings, &data));
         let materials: Vec<_> = snapshot
             .materials
             .iter()
@@ -105,6 +114,7 @@ fn gpu_raw_direct_shadows_match_batched_reference() {
         let assembled = crate::shader::direct_shadow_wgsl(kind, &materials).unwrap();
         assert!(assembled.resources.is_empty());
         let program = DirectShadowProgram::new(&device, kind, assembled.source, 0);
+        let spatial = BounceSpatialProgram::new(&device);
         let scene = backend.inline_scene().unwrap();
         let control = Control::new();
         for (name, input_lights) in [
@@ -147,7 +157,7 @@ fn gpu_raw_direct_shadows_match_batched_reference() {
                         DirectShadowFrame::new(
                             &snapshot,
                             &settings,
-                            input,
+                            (input.jitter, input.epsilon),
                             geometry.scene.scale,
                             history,
                             lights.len(),
@@ -178,6 +188,48 @@ fn gpu_raw_direct_shadows_match_batched_reference() {
                         _ => {}
                     }
                 }
+                if name == "mixed" {
+                    let width = settings.width as usize;
+                    let limit = geometry.filter_limit(&snapshot, width);
+                    let once = spatial_filter(width, &guide, &actual, limit);
+                    let twice = spatial_filter(width, &guide, &once, limit);
+                    let filtered = program
+                        .read_spatial(
+                            (&device, &queue),
+                            DirectShadowBindings {
+                                scene,
+                                primary: [&views[0], &views[1]],
+                                attributes: &attrs,
+                                bitmaps: &[],
+                                lights: &lights,
+                            },
+                            &settings,
+                            DirectShadowFrame::new(
+                                &snapshot,
+                                &settings,
+                                (input.jitter, input.epsilon),
+                                geometry.scene.scale,
+                                history,
+                                lights.len(),
+                            ),
+                            spatial.shadow_pass(limit),
+                        )
+                        .unwrap();
+                    for alpha in [3, 7] {
+                        assert!(once[31][alpha] > 1e-4);
+                        assert!((once[31][alpha] - twice[31][alpha]).abs() > 2e-6);
+                    }
+                    assert_ne!(once[31][3], once[31][7]);
+                    assert_eq!(filtered[32], [0.; 8]);
+                    for (i, (out, expected)) in filtered.iter().zip(once).enumerate() {
+                        for (j, (&a, b)) in out.iter().zip(expected).enumerate() {
+                            assert!(
+                                (a - b).abs() <= 2e-6 * b.abs().max(1.),
+                                "{kind:?} history {history} pixel {i} channel {j}: {a} vs {b}"
+                            );
+                        }
+                    }
+                }
                 if let Some(previous) = previous
                     && matches!(name, "area" | "mixed")
                 {
@@ -186,6 +238,108 @@ fn gpu_raw_direct_shadows_match_batched_reference() {
                 previous = Some(actual[98]);
             }
         }
+        let views =
+            [&positions, &normals].map(|data| texture_view(&device, &queue, &settings, data));
+        let source = forge_render_gpu::shader::materials(&materials, 1).unwrap();
+        let gpu = MaterialGpu {
+            primary: AmbientGpu {
+                device: &device,
+                queue: &queue,
+                textures: [&views[0], &views[1]],
+            },
+            materials: &source.source,
+            bitmaps: &[],
+        };
+        let mut live = HybridView::default();
+        live.prepare(&snapshot, &settings, &device, &queue).unwrap();
+        let prepared: Vec<_> = lights::prepare(&snapshot, false)
+            .unwrap()
+            .into_iter()
+            .filter(lights::PLight::casts_shadow)
+            .collect();
+        let mut reference: [History<[f32; 8]>; 2] = Default::default();
+        let cancelled = Control::new();
+        cancelled.cancel();
+        for (i, use_gpu, resident, stop) in [
+            (0, true, true, false),
+            (1, true, true, false),
+            (0, true, true, true),
+            (0, true, true, false),
+            (0, false, false, false),
+            (1, true, true, false),
+            (0, true, false, false),
+        ] {
+            let input = PrimaryInput {
+                jitter: if i == 0 { input.jitter } else { [0.25, -0.375] },
+                ..input
+            };
+            let actual = live.direct_shadows(
+                &snapshot,
+                &settings,
+                input,
+                if stop { &cancelled } else { &control },
+                use_gpu.then_some(gpu),
+            );
+            if stop {
+                assert!(matches!(actual, Err(RenderError::Cancelled)));
+                continue;
+            }
+            let history = &mut reference[i];
+            let raw = raw_direct_shadows(
+                (&geometry, &*backend),
+                &snapshot,
+                &settings,
+                input,
+                &prepared,
+                history.frames,
+                &control,
+            )
+            .unwrap();
+            let width = settings.width as usize;
+            history.accumulate(spatial_filter(
+                width,
+                &input,
+                &raw,
+                geometry.filter_limit(&snapshot, width),
+            ));
+            let actual = match actual.unwrap() {
+                ShadowSignal::Gpu(mean) => {
+                    assert!(resident);
+                    assert_eq!(mean.frames(), history.frames);
+                    mean.read_shadow_mean(&device, &queue).unwrap()
+                }
+                ShadowSignal::Cpu(mean) => {
+                    assert!(!resident, "{kind:?} unexpectedly staged a resident shadow");
+                    mean
+                }
+            };
+            assert_eq!(actual.len(), history.mean.len());
+            assert_eq!(actual[32], [0.; 8]);
+            assert!(actual[98][3] > actual[98][7] && actual[98][7] > 0.);
+            for (actual, expected) in actual.iter().zip(&history.mean) {
+                for (&a, &b) in actual.iter().zip(expected) {
+                    assert!(
+                        (a - b).abs() <= 2e-6 + 2e-4 * b.abs(),
+                        "{kind:?} jitter {i} frame {}: {a} vs {b}",
+                        history.frames
+                    );
+                }
+            }
+        }
+        live.reset();
+        assert!(matches!(
+            live.direct_shadows(&snapshot, &settings, input, &control, Some(gpu))
+                .unwrap(),
+            ShadowSignal::Gpu(mean) if mean.frames() == 1
+        ));
+        snapshot.lights = vec![no_shadow];
+        live.prepare(&snapshot, &settings, &device, &queue).unwrap();
+        assert!(
+            live.direct_shadows(&snapshot, &settings, input, &control, Some(gpu))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(live.shadows.is_empty());
     }
 }
 

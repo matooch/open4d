@@ -10,10 +10,13 @@ use forge_render_cpu::scene::{Hit, HitGeom, Scene};
 use forge_render_cpu::surface::Surface;
 use glam::DVec3;
 
-use crate::ambient::{AmbientFrame, AmbientProgram};
 use crate::ray::{self, BackendKind, DeviceQueries, Ray, RtBackend};
-use direct_shadow::{DirectShadowBindings, DirectShadowFrame, DirectShadowProgram};
-use reflection::{ReflectionBindings, ReflectionInput, ReflectionProgram};
+use ambient::{AmbientFrame, AmbientProgram};
+use ambient_history::{AmbientHistory, AmbientHistoryFrame, AmbientHistoryProgram, AmbientOutput};
+use bounce_spatial::{AmbientSpatialProgram, BounceSpatialProgram};
+use diffuse_history::{DiffuseHistory, DiffuseHistoryProgram};
+use direct_shadow::{DirectShadowBindings, DirectShadowFrame, DirectShadowProgram, read_encoded};
+use reflection::{BounceEntry, ReflectionBindings, ReflectionInput, ReflectionProgram};
 
 const SHADOW_RAYS: usize = 8;
 const BOUNCE_RAYS: usize = 8;
@@ -25,17 +28,22 @@ const PIXELS_PER_BATCH: usize = 2048;
 pub(crate) struct HybridView {
     backend: Option<(BackendKind, Box<dyn DeviceQueries>)>,
     ambient_program: Option<AmbientProgram>,
+    ambient_spatial: Option<AmbientSpatialProgram>,
+    ambient_history: Option<AmbientHistoryProgram>,
     shadow_program: Option<MaterialProgram<DirectShadowProgram>>,
     reflection_program: Option<MaterialProgram<ReflectionProgram>>,
+    diffuse_program: Option<MaterialProgram<ReflectionProgram>>,
+    bounce_spatial: Option<BounceSpatialProgram>,
+    bounce_history: Option<DiffuseHistoryProgram>,
     attributes: Option<wgpu::Buffer>,
     scene: Option<Snapshot>,
     geometry: Option<PrimaryGeometry>,
     settings: Option<RenderSettings>,
     // Each raster TAA jitter has different primary visibility.
-    ao: BTreeMap<[u32; 2], History<f32>>,
-    shadows: BTreeMap<[u32; 2], History<[f32; 8]>>,
-    reflections: BTreeMap<[u32; 2], History<[f32; 4]>>,
-    gi: BTreeMap<[u32; 2], History<[f32; 4]>>,
+    ao: BTreeMap<[u32; 2], AmbientState>,
+    shadows: BTreeMap<[u32; 2], SignalHistory<[f32; 8]>>,
+    reflections: BTreeMap<[u32; 2], BounceHistory>,
+    gi: BTreeMap<[u32; 2], BounceHistory>,
 }
 
 #[derive(Clone, Copy)]
@@ -77,12 +85,120 @@ struct History<T> {
     mean: Vec<T>,
 }
 
+type BounceHistory = SignalHistory<[f32; 4]>;
+pub(crate) type BounceSignal = HybridSignal<[f32; 4]>;
+pub(crate) type ShadowSignal = HybridSignal<[f32; 8]>;
+pub(crate) type AmbientSignal = HybridSignal<f32, AmbientOutput>;
+
+enum AmbientState {
+    Cpu(History<f32>),
+    Gpu {
+        mean: AmbientHistory,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    },
+}
+
+impl Default for AmbientState {
+    fn default() -> Self {
+        Self::Cpu(History::default())
+    }
+}
+
+impl AmbientState {
+    fn frames(&self) -> u32 {
+        match self {
+            Self::Cpu(history) => history.frames,
+            Self::Gpu { mean, .. } => mean.frames,
+        }
+    }
+}
+
+enum SignalHistory<T> {
+    Cpu(History<T>),
+    Gpu {
+        mean: DiffuseHistory,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    },
+}
+
+impl<T: Default> Default for SignalHistory<T> {
+    fn default() -> Self {
+        Self::Cpu(History::default())
+    }
+}
+
+impl<T> SignalHistory<T> {
+    fn frames(&self) -> u32 {
+        match self {
+            Self::Cpu(history) => history.frames,
+            Self::Gpu { mean, .. } => mean.frames(),
+        }
+    }
+}
+
+pub(crate) enum HybridSignal<T, G = DiffuseHistory> {
+    Cpu(Vec<T>),
+    Gpu(G),
+}
+
+impl<T, G> HybridSignal<T, G> {
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Cpu(pixels) if pixels.is_empty())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct PrimaryInput<'a> {
     pub positions: &'a [[f32; 4]],
     pub normals: &'a [[f32; 4]],
     pub jitter: [f32; 2],
     pub epsilon: f64,
+}
+
+/// Metadata is available before the first CPU consumer requests either plane.
+#[derive(Clone, Copy)]
+pub(crate) struct PrimarySource<'a> {
+    pub jitter: [f32; 2],
+    pub epsilon: f64,
+    pub pixels: PrimaryPixels<'a>,
+}
+
+type Plane = [[f32; 4]];
+
+#[derive(Clone, Copy)]
+pub(crate) enum PrimaryPixels<'a> {
+    #[cfg(test)]
+    Borrowed([&'a Plane; 2]),
+    Lazy(&'a dyn Fn() -> Result<[&'a Plane; 2], RenderError>),
+}
+
+impl<'a> PrimarySource<'a> {
+    fn read(self) -> Result<PrimaryInput<'a>, RenderError> {
+        let [positions, normals] = match self.pixels {
+            #[cfg(test)]
+            PrimaryPixels::Borrowed(planes) => planes,
+            PrimaryPixels::Lazy(read) => read()?,
+        };
+        Ok(PrimaryInput {
+            positions,
+            normals,
+            jitter: self.jitter,
+            epsilon: self.epsilon,
+        })
+    }
+}
+
+#[cfg(test)]
+impl<'a> From<PrimaryInput<'a>> for PrimarySource<'a> {
+    fn from(input: PrimaryInput<'a>) -> Self {
+        Self {
+            jitter: input.jitter,
+            epsilon: input.epsilon,
+            pixels: PrimaryPixels::Borrowed([input.positions, input.normals]),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -202,59 +318,124 @@ impl HybridView {
         Ok(())
     }
 
-    pub fn ambient_visibility(
+    pub fn ambient_visibility<'a>(
         &mut self,
         settings: &RenderSettings,
-        input: PrimaryInput<'_>,
+        input: impl Into<PrimarySource<'a>>,
         control: &Control,
         gpu: Option<AmbientGpu<'_>>,
-    ) -> Result<Vec<f32>, RenderError> {
+        format: wgpu::TextureFormat,
+    ) -> Result<AmbientSignal, RenderError> {
         let radius = settings.hybrid.ao_radius;
         if radius == 0.0 || settings.post.ssao_strength == 0.0 {
-            return Ok(vec![1.0; input.positions.len()]);
+            return Ok(AmbientSignal::Cpu(vec![
+                1.0;
+                settings.width as usize
+                    * settings.height as usize
+            ]));
         }
+        let input = input.into();
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
         let (kind, backend) = self.backend.as_ref().expect("prepared ray backend");
         let history = self.ao.entry(input.jitter.map(f32::to_bits)).or_default();
-        let raw = match (gpu, backend.inline_scene()) {
-            (Some(gpu), Some(scene)) => {
-                let result = self
+        let film = [settings.width, settings.height];
+        let strength = settings.post.ssao_strength as f32;
+        let limit = radius * 0.15;
+        if !matches!(history, AmbientState::Cpu(cpu) if cpu.frames != 0)
+            && let Some(gpu) = gpu
+            && let Some(scene) = backend.inline_scene()
+            && settings.width.max(settings.height).div_ceil(8)
+                <= gpu.device.limits().max_compute_workgroups_per_dimension
+        {
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            let pending = (|| {
+                let raw = self
                     .ambient_program
                     .get_or_insert_with(|| AmbientProgram::new(gpu.device, *kind))
-                    .read(
-                        (gpu.device, gpu.queue),
+                    .encode(
+                        gpu.device,
+                        &mut encoder,
                         scene,
                         gpu.textures,
                         settings,
-                        AmbientFrame::new(settings, history.frames, input.epsilon),
-                    );
-                match result {
-                    Err(RenderError::Unsupported(_)) => None,
-                    result => Some(result?),
+                        AmbientFrame::new(settings, history.frames(), input.epsilon),
+                    )?;
+                let filtered = self
+                    .ambient_spatial
+                    .get_or_insert_with(|| AmbientSpatialProgram::new(gpu.device))
+                    .encode(gpu.device, &mut encoder, gpu.textures, &raw, film, limit);
+                let previous = match history {
+                    AmbientState::Cpu(_) => None,
+                    AmbientState::Gpu { mean, .. } => Some(&*mean),
+                };
+                self.ambient_history
+                    .get_or_insert_with(|| AmbientHistoryProgram::new(gpu.device))
+                    .encode(
+                        gpu.device,
+                        &mut encoder,
+                        &filtered,
+                        previous,
+                        AmbientHistoryFrame {
+                            film,
+                            strength,
+                            format,
+                        },
+                    )
+            })();
+            match pending {
+                Ok((mean, output)) => {
+                    if control.is_cancelled() {
+                        return Err(RenderError::Cancelled);
+                    }
+                    gpu.queue.submit([encoder.finish()]);
+                    *history = AmbientState::Gpu {
+                        mean,
+                        device: gpu.device.clone(),
+                        queue: gpu.queue.clone(),
+                    };
+                    return Ok(AmbientSignal::Gpu(output));
                 }
+                Err(RenderError::Unsupported(_)) => {}
+                Err(err) => return Err(err),
             }
-            _ => None,
-        };
-        let visibility = match raw {
-            Some(raw) => raw,
-            None => raw_ambient_visibility(&**backend, settings, input, history.frames, control)?,
+        }
+        let input = input.read()?;
+        let visibility =
+            raw_ambient_visibility(&**backend, settings, input, history.frames(), control)?;
+        if control.is_cancelled() {
+            return Err(RenderError::Cancelled);
+        }
+        let filtered = spatial_filter(settings.width as usize, &input, &visibility, limit);
+        let restored = match history {
+            AmbientState::Gpu {
+                mean,
+                device,
+                queue,
+            } => Some(History {
+                frames: mean.frames,
+                mean: mean.read_mean(device, queue)?,
+            }),
+            AmbientState::Cpu(_) => None,
         };
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
-        let filtered = spatial_filter(settings.width as usize, &input, &visibility, radius * 0.15);
-        if control.is_cancelled() {
-            return Err(RenderError::Cancelled);
+        if let Some(restored) = restored {
+            *history = AmbientState::Cpu(restored);
         }
+        let AmbientState::Cpu(history) = history else {
+            unreachable!("ambient fallback restored the CPU history");
+        };
         history.accumulate(filtered);
-        let strength = settings.post.ssao_strength as f32;
-        Ok(history
-            .mean
-            .iter()
-            .map(|open| 1.0 - (1.0 - open) * strength)
-            .collect())
+        Ok(AmbientSignal::Cpu(
+            history
+                .mean
+                .iter()
+                .map(|open| 1.0 - (1.0 - open) * strength)
+                .collect(),
+        ))
     }
 }
 
@@ -335,24 +516,25 @@ fn raw_ambient_visibility(
 }
 
 impl HybridView {
-    pub fn direct_shadows(
+    pub fn direct_shadows<'a>(
         &mut self,
         snapshot: &Snapshot,
         settings: &RenderSettings,
-        input: PrimaryInput<'_>,
+        input: impl Into<PrimarySource<'a>>,
         control: &Control,
         gpu: Option<MaterialGpu<'_>>,
-    ) -> Result<Vec<[f32; 8]>, RenderError> {
+    ) -> Result<ShadowSignal, RenderError> {
         let lights: Vec<_> = lights::prepare(snapshot, settings.default_light)?
             .into_iter()
             .filter(lights::PLight::casts_shadow)
             .collect();
         if lights.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ShadowSignal::Cpu(Vec::new()));
         }
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
+        let input = input.into();
         if self.geometry.is_none() {
             self.geometry = Some(PrimaryGeometry::new(snapshot)?);
         }
@@ -362,6 +544,8 @@ impl HybridView {
             .shadows
             .entry(input.jitter.map(f32::to_bits))
             .or_default();
+        let width = settings.width as usize;
+        let limit = geometry.filter_limit(snapshot, width);
         let inline = match (gpu, backend.inline_scene()) {
             (Some(gpu), Some(scene)) => (|| {
                 let MaterialGpu {
@@ -382,57 +566,123 @@ impl HybridView {
                 }
                 let attributes =
                     resident_attributes(&mut self.attributes, device, snapshot, &geometry.scene)?;
-                MaterialProgram::get(&mut self.shadow_program, *kind, gpu, |materials| {
-                    let source = crate::shader::direct_shadow_source(*kind, materials);
-                    DirectShadowProgram::new(device, *kind, source, bitmaps.len())
-                })
-                .read(
-                    (device, queue),
-                    DirectShadowBindings {
-                        scene,
-                        primary: textures,
-                        attributes,
-                        bitmaps,
-                        lights: &lights,
-                    },
+                let spatial = self
+                    .bounce_spatial
+                    .get_or_insert_with(|| BounceSpatialProgram::new(device));
+                let program =
+                    MaterialProgram::get(&mut self.shadow_program, *kind, gpu, |materials| {
+                        let source = crate::shader::direct_shadow_source(*kind, materials);
+                        DirectShadowProgram::new(device, *kind, source, bitmaps.len())
+                    });
+                let bindings = DirectShadowBindings {
+                    scene,
+                    primary: textures,
+                    attributes,
+                    bitmaps,
+                    lights: &lights,
+                };
+                let frame = DirectShadowFrame::new(
+                    snapshot,
                     settings,
-                    DirectShadowFrame::new(
-                        snapshot,
-                        settings,
-                        input,
-                        geometry.scene.scale,
-                        history.frames,
-                        lights.len(),
-                    ),
-                )
+                    (input.jitter, input.epsilon),
+                    geometry.scene.scale,
+                    history.frames(),
+                    lights.len(),
+                );
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let filtered = program.encode(
+                    device,
+                    &mut encoder,
+                    bindings,
+                    settings,
+                    frame,
+                    Some(spatial.shadow_pass(limit)),
+                )?;
+                if let SignalHistory::Gpu { .. } | SignalHistory::Cpu(History { frames: 0, .. }) =
+                    history
+                {
+                    let program = self
+                        .bounce_history
+                        .get_or_insert_with(|| DiffuseHistoryProgram::new(device));
+                    let previous = match history {
+                        SignalHistory::Gpu { mean, .. } => Some(&*mean),
+                        SignalHistory::Cpu(_) => None,
+                    };
+                    match program.encode_planes(
+                        device,
+                        &mut encoder,
+                        [settings.width, settings.height],
+                        &filtered,
+                        previous,
+                        2,
+                    ) {
+                        Ok(mean) => {
+                            if control.is_cancelled() {
+                                return Err(RenderError::Cancelled);
+                            }
+                            queue.submit([encoder.finish()]);
+                            *history = SignalHistory::Gpu {
+                                mean: mean.clone(),
+                                device: device.clone(),
+                                queue: queue.clone(),
+                            };
+                            return Ok(ShadowSignal::Gpu(mean));
+                        }
+                        Err(RenderError::Unsupported(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                read_encoded((device, queue), encoder, &filtered).map(ShadowSignal::Cpu)
             })(),
             _ => Err(RenderError::Unsupported(
                 "no inline direct-shadow scene".into(),
             )),
         };
-        let pixels = match inline {
-            Err(RenderError::Unsupported(_)) => raw_direct_shadows(
-                (geometry, &**backend),
-                snapshot,
-                settings,
-                input,
-                &lights,
-                history.frames,
-                control,
-            )?,
+        let signal = match inline {
+            Err(RenderError::Unsupported(_)) => {
+                let input = input.read()?;
+                let pixels = raw_direct_shadows(
+                    (geometry, &**backend),
+                    snapshot,
+                    settings,
+                    input,
+                    &lights,
+                    history.frames(),
+                    control,
+                )?;
+                if control.is_cancelled() {
+                    return Err(RenderError::Cancelled);
+                }
+                ShadowSignal::Cpu(spatial_filter(width, &input, &pixels, limit))
+            }
             result => result?,
+        };
+        let ShadowSignal::Cpu(filtered) = signal else {
+            return Ok(signal);
         };
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
-        let width = settings.width as usize;
-        let limit = geometry.filter_limit(snapshot, width);
-        let filtered = spatial_filter(width, &input, &pixels, limit);
-        if control.is_cancelled() {
-            return Err(RenderError::Cancelled);
+        if let SignalHistory::Gpu {
+            mean,
+            device,
+            queue,
+        } = history
+        {
+            let cpu = History {
+                frames: mean.frames(),
+                mean: mean.read_shadow_mean(device, queue)?,
+            };
+            if control.is_cancelled() {
+                return Err(RenderError::Cancelled);
+            }
+            *history = SignalHistory::Cpu(cpu);
         }
+        let SignalHistory::Cpu(history) = history else {
+            unreachable!("CPU shadow history after fallback");
+        };
         history.accumulate(filtered);
-        Ok(history.mean.clone())
+        Ok(ShadowSignal::Cpu(history.mean.clone()))
     }
 
     #[cfg(test)]
@@ -448,6 +698,14 @@ impl HybridView {
         Some((
             self.attributes.as_ref()?.clone(),
             self.reflection_program.as_ref()?.program.pipeline(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub fn diffuse_residency(&self) -> Option<(wgpu::Buffer, wgpu::ComputePipeline)> {
+        Some((
+            self.attributes.as_ref()?.clone(),
+            self.diffuse_program.as_ref()?.program.pipeline(),
         ))
     }
 }
@@ -530,15 +788,51 @@ fn raw_direct_shadows(
 }
 
 impl HybridView {
-    pub fn indirect(
+    pub fn reflections<'a>(
+        &mut self,
+        snapshot: &Snapshot,
+        settings: &RenderSettings,
+        input: impl Into<PrimarySource<'a>>,
+        control: &Control,
+        gpu: Option<MaterialGpu<'_>>,
+    ) -> Result<BounceSignal, RenderError> {
+        self.indirect(
+            Bounce::Reflection,
+            snapshot,
+            settings,
+            input.into(),
+            control,
+            gpu,
+        )
+    }
+
+    pub fn diffuse<'a>(
+        &mut self,
+        snapshot: &Snapshot,
+        settings: &RenderSettings,
+        input: impl Into<PrimarySource<'a>>,
+        control: &Control,
+        gpu: Option<MaterialGpu<'_>>,
+    ) -> Result<BounceSignal, RenderError> {
+        self.indirect(
+            Bounce::Diffuse,
+            snapshot,
+            settings,
+            input.into(),
+            control,
+            gpu,
+        )
+    }
+
+    fn indirect(
         &mut self,
         bounce: Bounce,
         snapshot: &Snapshot,
         settings: &RenderSettings,
-        input: PrimaryInput<'_>,
+        input: PrimarySource<'_>,
         control: &Control,
         gpu: Option<MaterialGpu<'_>>,
-    ) -> Result<Vec<[f32; 4]>, RenderError> {
+    ) -> Result<BounceSignal, RenderError> {
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
@@ -554,8 +848,18 @@ impl HybridView {
         }
         .entry(input.jitter.map(f32::to_bits))
         .or_default();
-        let inline = match (bounce, gpu, backend.inline_scene()) {
-            (Bounce::Reflection, Some(gpu), Some(scene)) => (|| {
+        let width = settings.width as usize;
+        let limit = geometry.filter_limit(snapshot, width);
+        let frame = ReflectionInput {
+            snapshot,
+            settings,
+            jitter: input.jitter,
+            epsilon: input.epsilon,
+            scale: geometry.scene.scale,
+            history: history.frames(),
+        };
+        let inline = match (gpu, backend.inline_scene()) {
+            (Some(gpu), Some(scene)) => (|| {
                 let AmbientGpu {
                     device,
                     queue,
@@ -563,72 +867,142 @@ impl HybridView {
                 } = gpu.primary;
                 let storage_bindings = if *kind == BackendKind::Compute { 7 } else { 3 };
                 let limits = device.limits();
+                let frame_textures = 2 + usize::from(matches!(bounce, Bounce::Reflection));
                 if limits.max_storage_buffers_per_shader_stage < storage_bindings
-                    || gpu.bitmaps.len() + 3 > limits.max_sampled_textures_per_shader_stage as usize
+                    || gpu.bitmaps.len() + frame_textures
+                        > limits.max_sampled_textures_per_shader_stage as usize
                 {
                     return Err(RenderError::Unsupported(
-                        "raw reflection bindings exceed device limits".into(),
+                        "raw bounce bindings exceed device limits".into(),
                     ));
                 }
                 let attributes =
                     resident_attributes(&mut self.attributes, device, snapshot, &geometry.scene)?;
-                MaterialProgram::get(&mut self.reflection_program, *kind, gpu, |materials| {
-                    let source = crate::shader::reflection_source(*kind, materials);
-                    ReflectionProgram::new(device, *kind, source, gpu.bitmaps.len())
-                })
-                .read(
-                    (device, queue),
-                    ReflectionBindings {
-                        scene,
-                        primary: textures,
-                        attributes,
-                        bitmaps: gpu.bitmaps,
-                        lights: &lights,
-                    },
-                    ReflectionInput {
-                        snapshot,
-                        settings,
-                        input,
-                        scale: geometry.scene.scale,
-                        history: history.frames,
-                    },
-                )
+                let cache = match bounce {
+                    Bounce::Reflection => &mut self.reflection_program,
+                    Bounce::Diffuse => &mut self.diffuse_program,
+                };
+                let entry = BounceEntry::live(bounce);
+                let program = MaterialProgram::get(cache, *kind, gpu, |materials| {
+                    ReflectionProgram::for_entry(
+                        device,
+                        *kind,
+                        entry.source(*kind, materials),
+                        gpu.bitmaps.len(),
+                        entry,
+                    )
+                });
+                let bindings = || ReflectionBindings {
+                    scene,
+                    primary: textures,
+                    attributes,
+                    bitmaps: gpu.bitmaps,
+                    lights: &lights,
+                };
+                if !matches!(entry, BounceEntry::Diffuse { reduced: true }) {
+                    let spatial = self
+                        .bounce_spatial
+                        .get_or_insert_with(|| BounceSpatialProgram::new(device));
+                    if frame.history == 0 || matches!(history, BounceHistory::Gpu { .. }) {
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        let filtered = program.encode(
+                            (device, queue),
+                            &mut encoder,
+                            bindings(),
+                            frame,
+                            Some(spatial.pass(limit)),
+                        )?;
+                        let program = self
+                            .bounce_history
+                            .get_or_insert_with(|| DiffuseHistoryProgram::new(device));
+                        let previous = match history {
+                            BounceHistory::Gpu { mean, .. } => Some(&*mean),
+                            BounceHistory::Cpu(_) => None,
+                        };
+                        match program.encode(
+                            device,
+                            &mut encoder,
+                            [settings.width, settings.height],
+                            &filtered,
+                            previous,
+                        ) {
+                            Ok(mean) => {
+                                if control.is_cancelled() {
+                                    return Err(RenderError::Cancelled);
+                                }
+                                queue.submit([encoder.finish()]);
+                                *history = BounceHistory::Gpu {
+                                    mean: mean.clone(),
+                                    device: device.clone(),
+                                    queue: queue.clone(),
+                                };
+                                return Ok((BounceSignal::Gpu(mean), true));
+                            }
+                            Err(RenderError::Unsupported(_)) => {}
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    program
+                        .read_spatial((device, queue), bindings(), frame, spatial.pass(limit))
+                        .map(|pixels| (BounceSignal::Cpu(pixels), true))
+                } else {
+                    program
+                        .read((device, queue), bindings(), frame)
+                        .map(|pixels| (BounceSignal::Cpu(pixels), false))
+                }
             })(),
-            _ => Err(RenderError::Unsupported(
-                "no inline reflection scene".into(),
-            )),
+            _ => Err(RenderError::Unsupported("no inline bounce scene".into())),
         };
-        let pixels = match inline {
-            Err(RenderError::Unsupported(_)) => raw_indirect(
-                (geometry, &**backend),
-                bounce,
-                ReflectionInput {
-                    snapshot,
-                    settings,
-                    input,
-                    scale: geometry.scene.scale,
-                    history: history.frames,
-                },
-                &lights,
-                control,
-            )?,
+        let (signal, spatial_done) = match inline {
+            Err(RenderError::Unsupported(_)) => (
+                BounceSignal::Cpu(raw_indirect(
+                    (geometry, &**backend),
+                    bounce,
+                    frame,
+                    input.read()?,
+                    &lights,
+                    control,
+                )?),
+                false,
+            ),
             result => result?,
         };
+        let BounceSignal::Cpu(pixels) = signal else {
+            return Ok(signal);
+        };
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
-        let width = settings.width as usize;
-        let filtered = spatial_filter(
-            width,
-            &input,
-            &pixels,
-            geometry.filter_limit(snapshot, width),
-        );
+        let filtered = if spatial_done {
+            pixels
+        } else {
+            spatial_filter(width, &input.read()?, &pixels, limit)
+        };
         if control.is_cancelled() {
             return Err(RenderError::Cancelled);
         }
+        // Move the accepted mean to the CPU only when adopting a fallback
+        // frame, even if inline GPU inputs are unavailable to this call.
+        if let BounceHistory::Gpu {
+            mean,
+            device,
+            queue,
+        } = history
+        {
+            let cpu = History {
+                frames: mean.frames(),
+                mean: mean.read_mean(device, queue)?,
+            };
+            if control.is_cancelled() {
+                return Err(RenderError::Cancelled);
+            }
+            *history = BounceHistory::Cpu(cpu);
+        }
+        let BounceHistory::Cpu(history) = history else {
+            unreachable!("CPU history after fallback");
+        };
         history.accumulate(filtered);
-        Ok(history.mean.clone())
+        Ok(BounceSignal::Cpu(history.mean.clone()))
     }
 }
 
@@ -638,10 +1012,10 @@ fn raw_indirect(
     ReflectionInput {
         snapshot,
         settings,
-        input,
         history,
         ..
     }: ReflectionInput<'_>,
+    input: PrimaryInput<'_>,
     lights: &[lights::PLight],
     control: &Control,
 ) -> Result<Vec<[f32; 4]>, RenderError> {
@@ -736,6 +1110,27 @@ fn add_rgb(pixel: &mut [f32; 4], value: DVec3) {
     pixel.add_scaled(value.extend(0.0).to_array().map(|v| v as f32), 1.0);
 }
 
+fn secondary_visibility_ray(
+    position: DVec3,
+    geometric_normal: DVec3,
+    direction: DVec3,
+    distance: f64,
+    epsilon: f64,
+) -> Ray {
+    // The batched reference also sends f32 rays to the selected backend.
+    let offset = epsilon.max(64. * f64::from(f32::EPSILON) * position.abs().max_element());
+    let side = if geometric_normal.dot(direction) < 0. {
+        -1.
+    } else {
+        1.
+    };
+    Ray {
+        origin: position + geometric_normal * (side * offset),
+        direction,
+        t_max: (distance * (1. - 1e-6) - offset).max(0.),
+    }
+}
+
 fn add_secondary_direct(
     backend: &dyn RtBackend,
     light: &lights::PLight,
@@ -764,11 +1159,13 @@ fn add_secondary_direct(
             continue;
         }
         if light.casts_shadow() {
-            rays.push(Ray {
-                origin: p.position + p.geometric_normal * epsilon,
-                direction: sample.wi,
-                t_max: (sample.dist * (1.0 - 1e-6) - epsilon).max(0.0),
-            });
+            rays.push(secondary_visibility_ray(
+                p.position,
+                p.geometric_normal,
+                sample.wi,
+                sample.dist,
+                epsilon,
+            ));
             contributions.push((s.pixel, value));
         } else {
             add_rgb(&mut pixels[s.pixel], value);
@@ -793,8 +1190,20 @@ struct PrimaryGeometry {
     ends: Vec<usize>,
 }
 
+#[path = "ambient.rs"]
+mod ambient;
+
+#[path = "ambient_history.rs"]
+mod ambient_history;
+
 #[path = "direct_shadow.rs"]
 mod direct_shadow;
+
+#[path = "bounce_spatial.rs"]
+mod bounce_spatial;
+
+#[path = "diffuse_history.rs"]
+mod diffuse_history;
 
 #[cfg(test)]
 #[path = "receiver_tests.rs"]
@@ -976,24 +1385,527 @@ fn spatial_filter<T: Signal>(width: usize, g: &PrimaryInput<'_>, mask: &[T], lim
 mod tests {
     use super::*;
     use crate::ray::{RayHit, SceneStats};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
+
+    fn gpu(hardware: bool) -> Option<(wgpu::Device, wgpu::Queue)> {
+        type DeviceRequest = OnceLock<Result<(wgpu::Device, wgpu::Queue), String>>;
+        static COMPUTE: DeviceRequest = OnceLock::new();
+        static HARDWARE: DeviceRequest = OnceLock::new();
+        let result = if hardware {
+            HARDWARE.get_or_init(crate::request_rt_device)
+        } else {
+            COMPUTE.get_or_init(crate::request_default_device)
+        };
+        match result {
+            Ok(gpu) => Some(gpu.clone()),
+            Err(err) if std::env::var("FORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
+                panic!("FORGE_REQUIRE_GPU=1 but no GPU: {err}");
+            }
+            Err(err) => {
+                eprintln!("skipping GPU test: {err}");
+                None
+            }
+        }
+    }
 
     #[test]
-    fn gpu_raw_ao_matches_cpu_across_all_quad_phases() {
+    fn gpu_history_matches_cpu_without_overwriting_previous_mean() {
+        let _serial = crate::gpu_test_serial();
+        let Some((device, queue)) = gpu(false) else {
+            return;
+        };
+        for planes in [1, 2] {
+            check_gpu_history(&device, &queue, planes);
+        }
+    }
+
+    fn check_gpu_history(device: &wgpu::Device, queue: &wgpu::Queue, planes: usize) {
+        use forge_render_gpu::{await_mapped, map_read};
+        use wgpu::{BufferUsages as Usage, util::DeviceExt};
+
+        const W: usize = 19;
+        const H: usize = 11;
+        const STRIDE: usize = W.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize / 16);
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: None,
+            source: wgpu::ShaderSource::Wgsl(crate::shader::DIFFUSE_HISTORY_WGSL.into()),
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: None,
+            layout: None,
+            module: &module,
+            entry_point: Some("diffuse_history"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let layout = pipeline.get_bind_group_layout(0);
+        let init = |contents: &[u8], usage| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents,
+                usage,
+            })
+        };
+        let padded_pixels = planes * STRIDE * H;
+        let dirty = vec![[123.0_f32; 4]; padded_pixels];
+        let dirty = bytemuck::cast_slice(&dirty);
+        let initial = init(dirty, Usage::STORAGE);
+        let frames: Vec<Vec<[f32; 4]>> = [0.0, 512.0, -3.0, 9.0, 2.0]
+            .into_iter()
+            .map(|shift| {
+                (0..planes * W * H)
+                    .map(|i| {
+                        if shift == 0.0 && (i / planes) % W == W - 1 {
+                            [0.0; 4]
+                        } else {
+                            let v = (i as f32 - 93.0) * 0.125;
+                            [v + shift, -2.0 * v - shift, shift - v, v * 0.25 + shift]
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let size = dirty.len() as u64;
+        // Order: first, abandoned, second, third, saturated. Third reads second;
+        // both second and saturated read first, even after the abandoned dispatch.
+        let steps = [
+            (None, 0_u32),
+            (Some(0), 1),
+            (Some(0), 1),
+            (Some(2), 2),
+            (Some(0), u32::MAX),
+        ];
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: size * steps.len() as u64,
+            usage: Usage::COPY_DST | Usage::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut outputs = Vec::new();
+        let mut references: Vec<History<[f32; 4]>> = Vec::new();
+        for (i, (parent, count)) in steps.into_iter().enumerate() {
+            let weight = 1.0 / count.saturating_add(1) as f32;
+            let params = [
+                W as u32,
+                H as u32,
+                STRIDE as u32,
+                count,
+                weight.to_bits(),
+                planes as u32,
+                0,
+                0,
+            ];
+            let uniform = init(bytemuck::bytes_of(&params), Usage::UNIFORM);
+            let input = init(bytemuck::cast_slice(&frames[i]), Usage::STORAGE);
+            let output = init(dirty, Usage::STORAGE | Usage::COPY_SRC);
+            let buffers = [
+                &uniform,
+                &input,
+                parent.map_or(&initial, |p| &outputs[p]),
+                &output,
+            ];
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &layout,
+                entries: &std::array::from_fn::<_, 4, _>(|slot| wgpu::BindGroupEntry {
+                    binding: slot as u32,
+                    resource: buffers[slot].as_entire_binding(),
+                }),
+            });
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &group, &[]);
+                pass.dispatch_workgroups(
+                    (STRIDE as u32).div_ceil(8),
+                    (H as u32).div_ceil(8),
+                    planes as u32,
+                );
+            }
+            let mut history = History {
+                frames: count,
+                mean: parent.map_or_else(Vec::new, |p| references[p].mean.clone()),
+            };
+            history.accumulate(frames[i].clone());
+            assert_eq!(history.frames, count.saturating_add(1));
+            references.push(history);
+            outputs.push(output);
+        }
+        for (i, output) in outputs.iter().enumerate() {
+            encoder.copy_buffer_to_buffer(output, 0, &staging, i as u64 * size, size);
+        }
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        await_mapped(device, &map_read(&slice)).unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let actual: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        assert_eq!(actual.len(), references.len() * padded_pixels);
+        for (i, (rows, cpu)) in actual
+            .chunks_exact(padded_pixels)
+            .zip(&references)
+            .enumerate()
+        {
+            for (row_index, row) in rows.as_chunks::<STRIDE>().0.iter().enumerate() {
+                let (plane, y) = (row_index / H, row_index % H);
+                for (x, pixel) in row.iter().enumerate() {
+                    if x >= W {
+                        assert_eq!(pixel.map(f32::to_bits), [0; 4], "padding at {x},{y}");
+                        continue;
+                    }
+                    let expected = cpu.mean[planes * (y * W + x) + plane];
+                    if i == 0 {
+                        assert_eq!(pixel.map(f32::to_bits), expected.map(f32::to_bits));
+                    } else {
+                        for (&sample, expected) in pixel.iter().zip(expected) {
+                            let scale = if i == 4 && x == W - 1 {
+                                assert_ne!(expected, 0.0);
+                                expected.abs()
+                            } else {
+                                expected.abs().max(1.0)
+                            };
+                            assert!(
+                                (sample - expected).abs() <= 2e-6 * scale,
+                                "history {i} at {x},{y}: {sample} != {expected}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_shadow_history_copies_both_planes_and_restores_interleaved_cpu_order() {
+        let _serial = crate::gpu_test_serial();
+        use forge_render_gpu::{await_mapped, map_read};
+        use wgpu::{BufferUsages as Usage, util::DeviceExt};
+
+        let Some((device, queue)) = gpu(false) else {
+            return;
+        };
+        const W: usize = 19;
+        const H: usize = 11;
+        const STRIDE: usize = W.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize / 16);
+        const PLANE: usize = STRIDE * H;
+        let film = [W as u32, H as u32];
+        let extent = wgpu::Extent3d {
+            width: film[0],
+            height: film[1],
+            depth_or_array_layers: 4,
+        };
+        let layers = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Float,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let sentinels = [[91.0_f32, -7., 23., 3.], [17., 22., -3., 12.]];
+        for (layer, value) in [0, 3].into_iter().zip(sentinels) {
+            let mut dst = layers.as_image_copy();
+            dst.origin.z = layer;
+            queue.write_texture(
+                dst,
+                bytemuck::cast_slice(&[value; W * H]),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(film[0] * 16),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    depth_or_array_layers: 1,
+                    ..extent
+                },
+            );
+        }
+        let program = DiffuseHistoryProgram::new(&device);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut reference = History::default();
+        let mut accepted = None;
+        for shift in [0., 128., 2.] {
+            let samples: Vec<[f32; 4]> = (0..W * H)
+                .flat_map(|i| {
+                    let x = i as f32 * 0.125;
+                    if i % W == W - 1 {
+                        [[0.; 4]; 2]
+                    } else {
+                        [
+                            [x, x + shift, 3., 2. + shift],
+                            [x + 10., 5., x, 1. + x + 2. * shift],
+                        ]
+                    }
+                })
+                .collect();
+            let signal = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&samples),
+                usage: Usage::STORAGE,
+            });
+            if shift == 0. {
+                let alignment = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+                let max_pitch = u32::MAX / alignment * alignment;
+                for invalid_film in [[0, film[1]], [max_pitch / 16, u32::MAX]] {
+                    assert!(matches!(
+                        program.encode_planes(
+                            &device,
+                            &mut encoder,
+                            invalid_film,
+                            &signal,
+                            None,
+                            2
+                        ),
+                        Err(RenderError::Unsupported(_)),
+                    ));
+                }
+            }
+            let pending = program
+                .encode_planes(&device, &mut encoder, film, &signal, accepted.as_ref(), 2)
+                .unwrap();
+            if shift != 128. {
+                reference.accumulate(samples);
+                assert_eq!(pending.frames(), reference.frames);
+                accepted = Some(pending);
+            }
+        }
+        let accepted = accepted.unwrap();
+        accepted.copy_plane_to_layer(&mut encoder, &layers, 0, 1);
+        accepted.copy_plane_to_layer(&mut encoder, &layers, 1, 2);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (4 * PLANE * 16) as u64,
+            usage: Usage::COPY_DST | Usage::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            layers.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((STRIDE * 16) as u32),
+                    rows_per_image: Some(film[1]),
+                },
+            },
+            extent,
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        await_mapped(&device, &map_read(&slice)).unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        let copied: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+        let fallback = accepted.read_mean(&device, &queue).unwrap();
+        assert_eq!(fallback, reference.mean);
+        for (i, pair) in reference.mean.as_chunks::<2>().0.iter().enumerate() {
+            let pixel = i / W * STRIDE + i % W;
+            assert_eq!(copied[pixel], sentinels[0]);
+            assert_eq!(copied[PLANE + pixel], pair[0]);
+            assert_eq!(copied[2 * PLANE + pixel], pair[1]);
+            assert_eq!(copied[3 * PLANE + pixel], sentinels[1]);
+        }
+    }
+
+    #[test]
+    fn gpu_ambient_history_preserves_raw_mean_and_copies_both_lighting_formats() {
+        use super::ambient_history::{AmbientHistory, AmbientHistoryFrame, AmbientHistoryProgram};
+        use forge_render_gpu::{await_mapped, map_read};
+        use wgpu::{BufferUsages as Usage, TextureFormat, util::DeviceExt};
+
+        let _serial = crate::gpu_test_serial();
+        let Some((device, queue)) = gpu(false) else {
+            return;
+        };
+        const W: u32 = 19;
+        const H: u32 = 11;
+        let program = AmbientHistoryProgram::new(&device);
+        let mut accepted: Option<AmbientHistory> = None;
+        let mut cpu = History::default();
+        for (step, (format, strength)) in [
+            (TextureFormat::R32Float, 1.0),
+            (TextureFormat::Rgba32Float, 1.0),
+            (TextureFormat::Rgba32Float, 0.35),
+            (TextureFormat::R32Float, 0.75),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let samples: Vec<f32> = (0..W * H)
+                .map(|i| match i % W {
+                    x if x == W - 1 => 1.0,
+                    0 if step < 3 => 0.0,
+                    1 if step == 0 => f32::EPSILON / 16.0,
+                    _ => ((i * 17 + step as u32 * 23) % 97) as f32 / 101.0,
+                })
+                .collect();
+            let filtered = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&samples),
+                usage: Usage::STORAGE,
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            let frame = AmbientHistoryFrame {
+                film: [W, H],
+                strength,
+                format,
+            };
+            if step == 0 {
+                for film in [[0, H], [u32::MAX, H], [W, u32::MAX]] {
+                    assert!(matches!(
+                        program.encode(
+                            &device,
+                            &mut encoder,
+                            &filtered,
+                            None,
+                            AmbientHistoryFrame { film, ..frame },
+                        ),
+                        Err(RenderError::Unsupported(_))
+                    ));
+                }
+            } else if step == 3 {
+                cpu.frames = u32::MAX;
+                accepted.as_mut().unwrap().frames = u32::MAX;
+            }
+            let (next, output) = program
+                .encode(&device, &mut encoder, &filtered, accepted.as_ref(), frame)
+                .unwrap();
+            if step == 1 {
+                queue.submit([encoder.finish()]);
+                continue;
+            }
+            cpu.accumulate(samples);
+            assert_eq!(next.frames, cpu.frames);
+            let channels = if format == TextureFormat::R32Float {
+                1
+            } else {
+                4
+            };
+            let layer = u32::from(channels == 4);
+            let extent = wgpu::Extent3d {
+                width: W,
+                height: H,
+                depth_or_array_layers: 1 + 2 * layer,
+            };
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            for (z, sentinel) in [(0, [2.0_f32, 3., 5., 7.]), (2, [11., 13., 17., 19.])]
+                .into_iter()
+                .filter(|_| layer != 0)
+            {
+                let mut dst = texture.as_image_copy();
+                dst.origin.z = z;
+                queue.write_texture(
+                    dst,
+                    bytemuck::cast_slice(&[sentinel; (W * H) as usize]),
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(W * 16),
+                        rows_per_image: None,
+                    },
+                    wgpu::Extent3d {
+                        depth_or_array_layers: 1,
+                        ..extent
+                    },
+                );
+            }
+            output.copy_to_layer(&mut encoder, &texture, layer);
+            let pitch = (W * channels * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let plane = u64::from(pitch * H);
+            let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: plane * u64::from(extent.depth_or_array_layers + 1),
+                usage: Usage::COPY_DST | Usage::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(pitch),
+                        rows_per_image: Some(H),
+                    },
+                },
+                extent,
+            );
+            encoder.copy_buffer_to_buffer(
+                &output.output,
+                0,
+                &staging,
+                plane * u64::from(extent.depth_or_array_layers),
+                plane,
+            );
+            queue.submit([encoder.finish()]);
+            let slice = staging.slice(..);
+            await_mapped(&device, &map_read(&slice)).unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let copied: &[f32] = bytemuck::cast_slice(&mapped);
+            let mean = next.read_mean(&device, &queue).unwrap();
+            assert_eq!(mean.len(), cpu.mean.len());
+            let stride = (pitch / 4) as usize;
+            let plane = stride * H as usize;
+            for (i, (&actual, &expected)) in mean.iter().zip(&cpu.mean).enumerate() {
+                if step == 0 || i % W as usize == W as usize - 1 {
+                    assert_eq!(actual.to_bits(), expected.to_bits());
+                } else if step == 3 && i % W as usize == 0 && expected > 0.0 {
+                    assert!((actual - expected).abs() <= 2e-6 * expected);
+                } else {
+                    assert!((actual - expected).abs() <= 2e-6);
+                }
+                let offset = i / W as usize * stride + i % W as usize * channels as usize;
+                let pixel = offset + layer as usize * plane;
+                if expected == 1.0 {
+                    assert_eq!(copied[pixel].to_bits(), 1.0_f32.to_bits());
+                } else if step == 0 && i % W as usize == 1 {
+                    assert_eq!(copied[pixel].to_bits(), 0);
+                } else {
+                    assert!((copied[pixel] - (1.0 - (1.0 - expected) * strength)).abs() <= 2e-6);
+                }
+                if layer != 0 {
+                    assert_eq!(copied[offset..offset + 4], [2., 3., 5., 7.]);
+                    assert!(
+                        copied[pixel + 1..pixel + 4]
+                            .iter()
+                            .all(|x| x.to_bits() == 0)
+                    );
+                    assert_eq!(
+                        copied[2 * plane + offset..2 * plane + offset + 4],
+                        [11., 13., 17., 19.]
+                    );
+                }
+            }
+            for row in copied[extent.depth_or_array_layers as usize * plane..].chunks_exact(stride)
+            {
+                assert!(
+                    row[(W * channels) as usize..]
+                        .iter()
+                        .all(|x| x.to_bits() == 0)
+                );
+            }
+            accepted = Some(next);
+        }
+    }
+
+    #[test]
+    fn gpu_raw_and_live_ao_match_cpu_on_cropped_film() {
         let _serial = crate::gpu_test_serial();
         use forge_render_api::{Instance, MaterialData, MeshData};
         use glam::DMat4;
 
-        for request in [crate::request_default_device, crate::request_rt_device] {
-            let (device, queue) = match request() {
-                Ok(gpu) => gpu,
-                Err(err) if std::env::var("FORGE_REQUIRE_GPU").as_deref() == Ok("1") => {
-                    panic!("FORGE_REQUIRE_GPU=1 but no GPU: {err}");
-                }
-                Err(err) => {
-                    eprintln!("skipping GPU test: {err}");
-                    return;
-                }
+        for hardware in [false, true] {
+            let Some((device, queue)) = gpu(hardware) else {
+                return;
             };
             let snapshot = Snapshot {
                 meshes: vec![MeshData::new(
@@ -1069,8 +1981,11 @@ mod tests {
                 texture.create_view(&Default::default())
             };
             let textures = [texture_view(&positions), texture_view(&normals)];
+            let views = [&textures[0], &textures[1]];
             let program = AmbientProgram::new(&device, kind);
+            let spatial = bounce_spatial::AmbientSpatialProgram::new(&device);
             let control = Control::new();
+            let mut distinguishes_pass_count = false;
             for phase in 0..4 {
                 let reference =
                     raw_ambient_visibility(&*backend, &settings, input, phase, &control).unwrap();
@@ -1078,7 +1993,7 @@ mod tests {
                     .read(
                         (&device, &queue),
                         backend.inline_scene().unwrap(),
-                        [&textures[0], &textures[1]],
+                        views,
                         &settings,
                         AmbientFrame::new(&settings, phase, input.epsilon),
                     )
@@ -1086,7 +2001,146 @@ mod tests {
                 assert_eq!(raw, reference, "{kind:?} phase {phase}");
                 let shared = if phase == 1 { 1.0 } else { 0.0 };
                 assert_eq!(raw, [shared, shared, 1., 0., 1., 0., 1., 0., 1.]);
+
+                let limit = settings.hybrid.ao_radius * 0.15;
+                let expected = spatial_filter(3, &input, &raw, limit);
+                let twice = spatial_filter(3, &input, &expected, limit);
+                distinguishes_pass_count |= expected != raw && expected != twice;
+                let mut encoder = device.create_command_encoder(&Default::default());
+                let encoded = program
+                    .encode(
+                        &device,
+                        &mut encoder,
+                        backend.inline_scene().unwrap(),
+                        views,
+                        &settings,
+                        AmbientFrame::new(&settings, phase, input.epsilon),
+                    )
+                    .unwrap();
+                let filtered =
+                    spatial.encode(&device, &mut encoder, views, &encoded, [3, 3], limit);
+                let actual: Vec<f32> = read_encoded((&device, &queue), encoder, &filtered).unwrap();
+                assert_eq!(actual.len(), expected.len());
+                assert_eq!(actual[2].to_bits(), 1.0_f32.to_bits());
+                for (i, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
+                    assert!(
+                        (actual - expected).abs() <= 2e-6,
+                        "{kind:?} phase {phase} pixel {i}: {actual} != {expected}"
+                    );
+                }
             }
+            assert!(
+                distinguishes_pass_count,
+                "fixture must distinguish a single pass"
+            );
+
+            let mut live = HybridView {
+                backend: Some((kind, backend)),
+                ..Default::default()
+            };
+            settings.post.ssao_strength = 0.6;
+            let mut cpu = HybridView::default();
+            cpu.prepare(&snapshot, &settings, &device, &queue).unwrap();
+            let gpu = AmbientGpu {
+                device: &device,
+                queue: &queue,
+                textures: views,
+            };
+            let r32 = wgpu::TextureFormat::R32Float;
+            let rgba32 = wgpu::TextureFormat::Rgba32Float;
+            let shifted = PrimaryInput {
+                jitter: [0.125, -0.125],
+                ..input
+            };
+            let compare = |signal: AmbientSignal, expected: AmbientSignal, channels| {
+                let AmbientSignal::Cpu(expected) = expected else {
+                    panic!("batched visibility should remain on the CPU");
+                };
+                let actual = match signal {
+                    AmbientSignal::Cpu(pixels) => {
+                        assert_eq!(channels, 0, "expected resident visibility on {kind:?}");
+                        pixels
+                    }
+                    AmbientSignal::Gpu(output) => {
+                        assert!(channels > 0, "fallback must remain on the CPU");
+                        let pixels: Vec<f32> = read_encoded(
+                            (&device, &queue),
+                            device.create_command_encoder(&Default::default()),
+                            &output.output,
+                        )
+                        .unwrap();
+                        assert_eq!(pixels.len(), 3 * 64);
+                        let mut visibility = Vec::new();
+                        for row in pixels.as_chunks::<64>().0 {
+                            for pixel in row[..3 * channels].chunks_exact(channels) {
+                                visibility.push(pixel[0]);
+                                assert!(pixel[1..].iter().all(|v| *v == 0.));
+                            }
+                            assert!(row[3 * channels..].iter().all(|v| *v == 0.));
+                        }
+                        visibility
+                    }
+                };
+                assert_eq!(actual[2].to_bits(), 1.0_f32.to_bits());
+                assert_eq!(actual.len(), expected.len());
+                for (actual, expected) in actual.into_iter().zip(expected) {
+                    assert!((actual - expected).abs() <= 2e-6, "{actual} != {expected}");
+                }
+            };
+            let mut step = |input: PrimaryInput<'_>, gpu, format, channels| {
+                let actual = live
+                    .ambient_visibility(&settings, input, &control, gpu, format)
+                    .unwrap();
+                let expected = cpu
+                    .ambient_visibility(&settings, input, &control, None, format)
+                    .unwrap();
+                compare(actual, expected, channels);
+            };
+            step(input, Some(gpu), r32, 1);
+            step(shifted, Some(gpu), rgba32, 4);
+            step(input, Some(gpu), rgba32, 4);
+            let cancelled = Control::new();
+            cancelled.cancel();
+            assert!(matches!(
+                live.ambient_visibility(&settings, input, &cancelled, Some(gpu), r32),
+                Err(RenderError::Cancelled)
+            ));
+            let key = input.jitter.map(f32::to_bits);
+            assert_eq!(live.ao[&key].frames(), 2);
+            let mut off = settings.clone();
+            off.post.ssao_strength = 0.;
+            assert!(matches!(
+                live.ambient_visibility(&off, input, &control, Some(gpu), r32),
+                Ok(AmbientSignal::Cpu(open)) if open == vec![1.0; 9]
+            ));
+            off.post.ssao_strength = settings.post.ssao_strength;
+            off.hybrid.ao_radius = 0.;
+            assert!(matches!(
+                live.ambient_visibility(&off, input, &control, Some(gpu), rgba32),
+                Ok(AmbientSignal::Cpu(open)) if open == vec![1.0; 9]
+            ));
+            assert_eq!(live.ao[&key].frames(), 2);
+            for route in [None, Some(gpu)] {
+                compare(
+                    live.ambient_visibility(&settings, input, &control, route, r32)
+                        .unwrap(),
+                    cpu.ambient_visibility(&settings, input, &control, None, r32)
+                        .unwrap(),
+                    0,
+                );
+            }
+            assert_eq!(live.ao[&key].frames(), 4);
+            assert_eq!(live.ao[&shifted.jitter.map(f32::to_bits)].frames(), 1);
+            live.reset();
+            cpu.reset();
+            compare(
+                live.ambient_visibility(&settings, input, &control, Some(gpu), r32)
+                    .unwrap(),
+                cpu.ambient_visibility(&settings, input, &control, None, r32)
+                    .unwrap(),
+                1,
+            );
+            assert_eq!(live.ao[&key].frames(), 1);
         }
     }
 
@@ -1169,9 +2223,13 @@ mod tests {
             }
         };
 
-        let visibility = view
-            .ambient_visibility(&settings, input, &Control::new(), None)
-            .unwrap();
+        let format = wgpu::TextureFormat::R32Float;
+        let AmbientSignal::Cpu(visibility) = view
+            .ambient_visibility(&settings, input, &Control::new(), None, format)
+            .unwrap()
+        else {
+            panic!("recording backend has no inline bindings");
+        };
         check_rays(&[0, 3, 4, 5, 6, 7]);
         // The full-resolution spatial filter still blends pixels 1 and 5
         // across quads; neither material nor depth/normal boundaries blend.
@@ -1180,17 +2238,17 @@ mod tests {
             [0.0, 0.25, 1.0, 1.0, 1.0, 2.0 / 3.0, 1.0, 1.0, 1.0]
         );
 
-        view.ambient_visibility(&settings, input, &Control::new(), None)
+        view.ambient_visibility(&settings, input, &Control::new(), None, format)
             .unwrap();
         check_rays(&[1, 3, 4, 5, 7, 6]);
 
         let cancelled = Control::new();
         cancelled.cancel();
         assert!(matches!(
-            view.ambient_visibility(&settings, input, &cancelled, None),
+            view.ambient_visibility(&settings, input, &cancelled, None, format),
             Err(RenderError::Cancelled)
         ));
         check_rays(&[]);
-        assert_eq!(view.ao[&[0; 2]].frames, 2);
+        assert_eq!(view.ao[&[0; 2]].frames(), 2);
     }
 }

@@ -963,6 +963,19 @@ Source: [area R](../roadmap/areas/R-realtime.md), decision
    Test 10,000 clones of one mesh and a transform-only update that changes the hits
    without rebuilding geometry.
 
+### Secondary-hit visibility origin
+
+- For a visibility ray spawned at a secondary surface in R24, offset its world-space
+  hit position along the geometric normal on the side the ray leaves
+  (`dot(Ng, direction) < 0` selects `-Ng`). The offset distance is
+  `max(frame_epsilon, 64 * f32::EPSILON * max(abs(hit_position)))`, where the last
+  maximum is over the three components. Use this rule in the batched reference
+  and the inline Compute, Metal and Vulkan paths. The position-scaled term
+  provides room for f32 hit reconstruction and origin rounding even at grazing angles.
+- Keep the light's sampling and shading position unchanged. Use the same offset
+  distance in the finite light segment bound; do not increase the traversal's
+  global minimum hit distance or ignore triangles by ID.
+
 ### R23.1 Metal acceleration structures (brief 211)
 
 Sources: [area R](../roadmap/areas/R-realtime.md), D19, and
@@ -1273,13 +1286,15 @@ R24 reflections and the R7 opaque GGX specular lobe. This is our own design.
   evaluation. Orient Ng and Ns toward the returning ray, reject either
   light horizon, and apply diffuse/specular flags before weighting by the
   cosine, light sample weight and reflection throughput. For shadow-casting
-  lights, offset by Ng and clip to `max(0, distance*(1-1e-6)-epsilon)`;
+  lights, use the R23 secondary-hit origin and clip to
+  `max(0, distance*(1-1e-6)-offset_distance)`;
   blocked rays multiply RGB by `(1-density) + density*shadow_color`.
   Sum hit emission and miss lighting in attempt order, then secondary
   contributions in prepared-light order and attempt order, as on CPU.
   Extend the same raw numerical acceptance to finite, area and infinite
   lights, mixed lobe flags and tinted partial occlusion. Include a blocker
-  beyond a finite emitter, which must not shadow that sample.
+  beyond a finite emitter, which must not shadow that sample, and an
+  unobstructed shadow ray leaving its source plane at less than one degree.
   Keep the CPU spatial filter, per-jitter history and batched fallback until
   live acceptance. Remeasure unchanged S10 and strict R26 only when enabling
   the live signal; this standalone allowance does not change R26.
@@ -1324,6 +1339,336 @@ R24.2 diffuse bounce and R24.8 inline secondary lighting. This is our own design
   diffuse it leaves the environment fields zero, omits group 0 binding
   3 entirely and retains prepared lights at binding 5. Use the same
   resident R23 scene and R25 attributes as the batched comparison.
+- After raw acceptance, Tier 2 dispatches diffuse GI with the same resident
+  R25 attributes as direct shadows and reflections, but with a separate
+  pipeline keyed by backend, material source and bitmap count. Bind current
+  raster bitmap views; do not bind or upload environment lighting for GI.
+  Use the existing batched fallback for unavailable or unsupported inline
+  dispatch. Both paths retain the same spatial filter, per-jitter history
+  and cancellation checks. Verify cropped warm and cold output after scene
+  edits, resource reuse across camera/light/bitmap-content changes, and a
+  visible diffuse AOV change from same-slot bitmap replacement on an
+  indirectly lit receiver. Keep all eight attempts, rerun strict R26 and
+  measure unchanged full-size S10 on Metal.
+
+### R24.10 Reduced-rate diffuse GI candidate (brief 214)
+
+Sources: [S10 effect budgets](../agents/tasks/214-realtime-performance.md#steps-spec-first-measure-after-each-step-on-the-m5-pro-record-in-the-report),
+R24.4 representative rotation and R24.9 diffuse transport. This is our own design.
+
+- Start with a separate raw compute entry covering absolute 2×2 quads.
+  Visit lanes in row-major order starting at `history_frame % 4`, wrapping
+  after lane 3. Out-of-film pixels and uncovered or invalid receivers
+  cannot represent any lane. Covered invalid receivers write exact zero.
+- Reuse the first compatible representative: same valid triangle key and
+  G-buffer material, shading-normal cosine at least `0.95`, world separation
+  at most `0.015 * scene_scale`, and absolute depth along either normal at
+  most one tenth of that distance. A zero normal cannot share a sample.
+  A lane that cannot reuse traces its own sample. Write full-resolution RGB;
+  no cross-quad reuse or blending. Surface variation within a triangle and
+  the lower sampling rate can introduce bias or variance.
+- Trace one R24.9 cosine attempt per representative using its absolute pixel
+  and the existing seed XOR history. Use the full opaque diffuse weight, not
+  one eighth; keep the existing `absolute_pixel * 8` secondary light stream for
+  attempt zero. Preserve black misses and secondary visibility and lighting.
+- The probe uses the R24.9 diffuse bindings and frame ABI without an
+  environment texture. Dispatch `ceil(width/2)` by `ceil(height/2)` logical
+  invocations in 8×8 workgroups. Allocate one output element for every
+  absolute film pixel. A crop does not shift the quad grid or the seed; the
+  primary textures carry the crop coverage.
+- Compare each phase on Compute and Metal to independently dispatched
+  isolated receivers at their original pixel coordinates. The test selects
+  the expected representatives independently from the shader and verifies
+  that varying per-lane radiance makes rotation and rejected reuse observable.
+- Translate this entry to SPIR-V, MSL and HLSL with each R23 selection. GPU
+  acceptance checks rotation, disjoint geometry and materials, depth and
+  normal discontinuities, partial absolute quads and black miss/invalid
+  output.
+
+The reduced entry can replace only inline diffuse GI. It uses the same resident
+R25 attributes, current material bitmap views, light inputs and per-jitter
+history as R24.9. Only the shader entry, dispatch extent and raw sample budget
+change. The full-resolution result still uses the existing spatial filter,
+history, cancellation checks and composition. Missing inline resources use
+the unchanged eight-attempt CPU batched estimator. Before selecting the
+reduced entry by default, require both strict R26 and the existing R24 hybrid
+quality assertions to pass. The candidate passed R26 on Compute and Metal
+with unchanged pins, but failed the R24 emissive-bounce PSNR improvement
+assertion; the default remains the eight-attempt inline estimator.
+
+### R24.11 GPU signal spatial reconstruction (brief 214)
+
+Sources: [S10 effect budgets](../agents/tasks/214-realtime-performance.md#steps-spec-first-measure-after-each-step-on-the-m5-pro-record-in-the-report)
+and the R24.3 spatial filter. This is our own design.
+
+- In a second compute pass, read the full-resolution eight-attempt bounce
+  signal directly from GPU storage. Write a separate buffer; never filter
+  in place or change the eight samples. Use absolute film coordinates,
+  including when the raster output is cropped.
+- Match the CPU filter: return the raw center unchanged if its coverage
+  is below 0.5. Otherwise start with twice the center and visit each
+  in-film neighbour in row-major order. Include it once if its coverage
+  tag equals the center's, the raster normal dot product is at least 0.95,
+  world separation is at most the filter limit, and absolute separation
+  along the center normal is at most one tenth of that limit. The limit
+  is three times the orthographic width (scene scale for other projections)
+  divided by the film width. The coverage tag carries material identity;
+  the triangle key in the normal's fourth component does not gate reuse.
+  Multiply by the reciprocal of the total weight.
+- Use two unfilterable primary texture views and two separate `vec4<f32>`
+  signal buffers. Pass `limit²` and `0.1 * limit` as f32 in a 16-byte
+  uniform. The GPU guide tests use f32, so a threshold tie can differ
+  from the CPU's f64 guide arithmetic. Do not change guide thresholds to
+  compensate.
+- Validate the standalone pass against the CPU filter on a cropped odd
+  film spanning multiple workgroups. Check all rejection rules, accepted
+  same-material neighbours with different triangle keys, and workgroup
+  and film boundaries. Raw passthrough must be exact; compare blended
+  components within `2e-6 * max(1, abs(expected))` to allow shader f32
+  arithmetic. Guide fixtures must discriminate rejection, not sit within
+  numeric roundoff of a decision threshold.
+- Translate the standalone shader to SPIR-V, MSL and HLSL before live use.
+  Live adoption requires the strict R26 matrix and existing R24 hybrid
+  quality assertions, with unchanged CPU fallback and per-jitter history.
+  This pass does not change the estimator, history or final composition.
+- Share one spatial pipeline per hybrid view across inline effects. Encode
+  transport and spatial reconstruction in separate
+  passes of one command encoder and copy only the filtered signal to staging.
+  Feed that result directly into per-jitter history; do not run the CPU
+  spatial filter a second time. Raw probes and the unadopted reduced-rate
+  candidate still read raw data; batched fallback retains CPU filtering.
+- For reflection and diffuse GI, compare the chained GPU result with one
+  CPU spatial pass over the same raw inline output. Exercise cropped
+  absolute coordinates, both camera projections and different jitter/history
+  inputs, with a signal that changes under each successive filter pass.
+- Inline direct shadows share this pass with the bounce signals. Each
+  shadow pixel stores two interleaved RGBA lanes: diffuse RGB with
+  unoccluded luminance and specular RGB with occluded luminance. Compute
+  guide acceptance and total weight once, but accumulate and normalize
+  each lane independently, including alpha. The 16-byte uniform carries
+  the lane count as a `u32`; bounce signals keep one lane. The host checks
+  the selected lane count against the raw buffer's pixel stride.
+- Compare chained shadow output against one CPU spatial pass over the
+  same raw lanes on cropped guides. Include guide-compatible black
+  neighbours, nonzero luminance in both lanes and an uncovered pixel;
+  require a fixture that distinguishes one pass from zero or two.
+  Preserve the eight shadow samples, no-light bypass, CPU fallback, and
+  per-jitter history after spatial filtering.
+
+### R24.12 GPU diffuse history (brief 214)
+
+Sources: the R24 per-jitter temporal mean and
+[S10 effect budgets](../agents/tasks/214-realtime-performance.md#steps-spec-first-measure-after-each-step-on-the-m5-pro-record-in-the-report).
+This is our own design.
+
+- The standalone pass consumes one spatially filtered RGBA signal in
+  compact, full-film row order. The previous and next means use full-film
+  rows padded to the GPU buffer-to-texture copy alignment (16 RGBA32F
+  pixels per 256 bytes). The pass explicitly zeros row padding. It
+  does not re-test coverage or operate in crop-relative coordinates.
+- The host passes the film size, padded stride, previous frame count and
+  f32 weight in a 32-byte uniform. The next frame count is the previous
+  count plus one with u32 saturation; weight is its f32 reciprocal,
+  matching CPU history. When the previous count is zero, copy the
+  filtered sample unchanged, without reading the previous mean.
+  Otherwise compute `previous + (filtered - previous) * weight` in all
+  four lanes.
+- Write to a separate buffer usable as a subsequent history input and
+  as a texture copy source. An unadopted result must not modify the
+  accepted mean. Live integration will own separate histories by exact
+  jitter and retain the current invalidation and fallback rules.
+- Translate to SPIR-V, MSL and HLSL. Compare on a non-aligned film
+  spanning multiple workgroups, with exact first-frame samples, zero
+  row padding, an unadopted update and a saturated count. Compare
+  accumulated values within `2e-6 * max(1, abs(expected))` for f32
+  arithmetic, using a distinct relative check for the small nonzero
+  change from a zero mean at the saturated count.
+
+- The encoder-oriented signal path returns a compact GPU storage buffer,
+  after optional R24.11 reconstruction, without submitting or mapping it.
+  The synchronous read path copies that same output to staging. Signal
+  stride is fixed by the dispatch layout: two RGBA lanes for direct
+  shadows and one for bounce signals.
+- Encode the R24.12 update from the compact signal, then copy its padded
+  result to one caller-selected RGBA32Float array layer. Copy the full
+  film from the origin, not the padding or a crop-relative rectangle.
+  Neither operation submits commands, and copying does not change the
+  accepted mean or other array layers. Reject padded allocations or
+  dispatch counts above device limits before encoding the update.
+- On an odd-width cropped film, compare two prepared diffuse transport
+  frames chained through one spatial pass, history and the layer copy
+  against CPU spatial filtering and history. Check the untouched
+  neighbouring layer and out-of-crop pixels. Run the probe on Compute
+  and the selected RT backend before changing live composition.
+
+#### Live Tier 2 diffuse history
+
+- For supported eight-attempt inline GI, encode transport, spatial
+  reconstruction and the padded mean in one submission. Adopt the new
+  mean only after the existing cancellation check; the previous buffer
+  stays unchanged. Do not map the mean on this route. Keep the CPU primary
+  guide readback for other effects, AOVs and fallback.
+- Each exact jitter key has one accepted mean and count, on GPU or CPU,
+  with the existing scene/settings resets. Seed transport with the accepted
+  count. If inline history becomes unsupported, read and de-pad the
+  accepted GPU mean once before accumulating the fallback frame. Once a
+  jitter has accepted a CPU frame, keep its mean on the CPU until reset;
+  inline transport and spatial reconstruction can still feed that mean.
+- Copy resident GI to the final compact RGBA32Float lighting layer, after
+  the present shadows (two layers), AO and reflection. GI alone is layer
+  zero. Determine GI availability from the signal, not CPU byte count.
+  Keep the AO-only R32Float path. Profile the GI submission under `rt-gi`
+  and the layer copy under `hybrid-upload`.
+- With cropped odd-width transport, interleave jitter keys, compare
+  accepted means against the existing reference and verify continuity
+  through a fallback and reset. Keep the R24 quality and R26 cross-tier
+  tests unchanged and remeasure the unchanged S10 fixture.
+
+#### Live Tier 2 reflection history
+
+- Apply the same padded single-RGBA history to supported inline
+  reflections, after their existing eight-attempt transport and spatial
+  reconstruction. Keep the HDR environment and secondary lighting inputs.
+  Reflections and GI share the history pipeline, not the accepted means or
+  counts. Each effect retains its own exact jitter keys, cancellation,
+  reset and GPU-to-CPU continuity rules.
+- Preserve compact layer order: two shadow layers when present, then AO,
+  reflection and GI when present. CPU signals upload to their assigned
+  layers; encode all resident bounce copies in one submission, after
+  queueing CPU writes. A lone reflection occupies layer zero, and AO
+  alone still uses R32Float. Profile reflection history under
+  `rt-reflections` and composition under `hybrid-upload`.
+- Check cropped odd-width reflections against CPU history across distinct
+  jitters, including HDR, cancellation, fallback and reset. Keep the
+  existing R24 mixed and isolated AOV comparisons and strict R26 limits,
+  then remeasure unchanged S10.
+
+#### Standalone direct-shadow history
+
+- Extend the R24.12 pass to accept R24.11's compact interleaved shadow
+  pairs. Plane 0 carries diffuse RGB and unoccluded luminance; plane 1
+  carries specular RGB and occluded luminance. Dispatch one Z slice per
+  plane. Read `current[2 * pixel + plane]` and write separate padded
+  full-film planes with the same row pitch as the single-lane path.
+  Both planes share one accepted frame count; all channels accumulate
+  independently with the unchanged weight and saturation rules.
+- Check total allocation, binding and shader index limits across both
+  planes. Zero padding independently and copy each plane directly to
+  its assigned RGBA32Float layer. Fallback readback removes padding
+  and restores the interleaved CPU order. Leave live shadow history and
+  composition unchanged until the standalone path is verified.
+- On an odd film, compare first and subsequent accepted samples against
+  the existing CPU history, including both luminance channels, black
+  pixels and an abandoned update. Verify each plane's copied layer,
+  untouched surrounding layers and zero padding using the R24.12
+  arithmetic limits above. Translate the shared module on all backends.
+
+#### Live Tier 2 direct-shadow history
+
+- Chain inline eight-attempt transport, one R24.11 spatial pass and the
+  two-plane R24.12 update in one encoder. Keep one accepted count per
+  exact jitter, independent of other effects. Cancelled frames and
+  shadowless lights do not advance history. Keep existing reset keys.
+- On fallback, use the accepted count for the next transport seed and
+  restore the accepted interleaved mean once before the CPU update.
+  Keep CPU history for that jitter until reset; inline filtering can
+  still supply samples to it. Preserve the batched CPU reconstruction.
+- Copy resident diffuse and specular shadow planes to compact layers
+  zero and one in the same submission as other resident lighting copies,
+  after queueing CPU writes. AO and bounce layer positions, shadow
+  enablement and both luminance channels are unchanged. Charge the
+  history submission to `rt-shadows` and the copies to `hybrid-upload`.
+- Verify the cropped odd-width path across interleaved jitters,
+  cancellation, fallback and reset. Retain the existing mixed AOV
+  comparisons and strict R26 budgets, then measure unchanged S10.
+
+### R24.13 GPU ambient-visibility spatial reconstruction (brief 214)
+
+Sources: the R24.3 spatial filter, R24.6 raw ambient visibility and the
+[S10 effect budgets](../agents/tasks/214-realtime-performance.md#steps-spec-first-measure-after-each-step-on-the-m5-pro-record-in-the-report).
+This is our own design.
+
+- After raw AO, encode one full-film spatial pass over compact `f32`
+  visibility. Within the same command encoder, read the raw buffer, use
+  the existing primary texture views as guides and write a separate
+  compact scalar buffer. Do not change quarter-rate grouping, phase
+  selection or raw default-open visibility.
+- Use the R24.11 row-major neighbourhood and exact coverage-tag test.
+  Pass through uncovered centers unchanged. The CPU AO world-space limit
+  is `0.15 * ao_radius`, independent of camera projection. Pass its square
+  and one tenth of the limit as f32; use the same normal threshold (0.95),
+  center weight (2), and reciprocal normalization as the CPU filter.
+  As in R24.11, guide decisions near a threshold can differ in f32.
+- Chain the raw pass and standalone scalar filter on a cropped odd film
+  for all four phases. Compare to one CPU filter pass with the same raw
+  values, within the R24.11 arithmetic limit; require exact default-open
+  passthrough and a fixture that distinguishes zero, one and two passes.
+  Translate the standalone shader to SPIR-V, MSL and HLSL.
+- This probe does not change live filtering, AO strength, temporal history,
+  fallback, or lighting layer formats.
+
+#### Standalone scalar ambient history and layer copy
+
+- Starting from compact filtered visibility, use the R24.12 saturated
+  sample count and host-computed reciprocal for the running mean. Store
+  the unstrengthened mean in a new compact scalar buffer. A first sample
+  is copied exactly; encoding an abandoned sample cannot modify its parent.
+- In the same dispatch, write a separate 256-byte-row-aligned copy source.
+  Evaluate `1 - (1 - mean) * strength` only for that output, including at
+  strength one. Write one scalar for the AO-only R32Float texture or
+  `[visibility, 0, 0, 0]` for the mixed RGBA32Float array. Keep open pixels
+  exactly one, row padding zero and adjacent layers untouched. Reject
+  empty or oversized footprints before allocating or encoding.
+- On an odd film, compare compact fallback means and accepted counts with
+  the CPU history, including discarded and saturated samples. Compare both
+  texture copies against CPU-strengthened visibility within the R24.12
+  arithmetic limit, including a strength change and exact open pixels.
+  Translate the standalone module to SPIR-V, MSL and HLSL. This probe does
+  not change the live AO route.
+
+#### Live scalar ambient visibility
+
+- With supported inline bindings and film footprints, encode raw AO,
+  exactly one spatial pass and scalar history together without mapping
+  visibility. Rotate the quarter-rate representative phase from the
+  accepted count for the exact jitter. Keep only the compact unstrengthened
+  mean and count in history; the current lighting signal owns the padded
+  strengthened copy source. Cancellation before adoption leaves the
+  previous mean and count unchanged.
+- If inline AO becomes unavailable, restore the accepted compact mean and
+  count once, then continue on the CPU for that jitter until reset. Keep the
+  zero-radius and zero-strength paths open without advancing history.
+- Select R32Float when AO is the only available lighting signal and
+  RGBA32Float otherwise. In the mixed array, AO follows the two shadow
+  layers if present and precedes reflection and GI. Copy resident layers
+  in one lighting upload submission without overwriting adjacent layers.
+- Compare the live GPU route against batched AO on an odd cropped film
+  across interleaved jitters, both output formats, cancellation, fallback
+  and reset. Retain the R24 AO quality and mixed-layer checks and measure
+  the same full-size S10 workload under the R26 budgets.
+
+### R24.14 Demand-driven primary readback (brief 214)
+
+Sources: R24.5 primary visibility, the R24.12–13 resident effects and
+[S10 profiling](PERFORMANCE.md#6-s10-real-time-render-frame-r8-brief-204).
+This is an internal performance rule, not a change to the estimators.
+
+- Inline transport and spatial dispatch consume G0/G1 texture views and
+  scalar frame metadata (jitter and epsilon), not host copies. Batched
+  transport and host spatial filtering request the host pixels lazily.
+  The first request copies and maps both planes; all later requests in that
+  raster sample reuse the same successful read. Propagate read errors.
+- Empty shadow signals and AO with zero radius or strength do not request
+  host pixels. Do not change fallback, history adoption or cancellation.
+- Output reuses any primary planes already read by hybrid effects. Otherwise
+  use the existing AOV dependency selection: beauty alone reads neither
+  plane; Depth reads G0; Normal and Object ID require both. Preserve output
+  and coverage exactly with and without a fallback read.
+- On a profiled frame, record only actual primary read time, once per
+  raster sample and separately from the requesting effect. Do not record
+  `hybrid-primary` when no hybrid CPU request occurs. Retain existing
+  synchronization for other passes, without adding clock reads to normal
+  rendering. Check both fully inline and shared batched routes.
 
 ## R25 Progressive GPU path tracing (brief 202)
 

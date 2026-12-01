@@ -36,6 +36,208 @@ Brief 204 measured the S10 scene (1 M polygons, 10 000 clones, 1080p) on the M5 
 5. Fill in the Report below and set the Status line to `done`, or `blocked` with the reason.
 
 ## Report (implementer fills in)
+- **Demand-driven primary readback:** Inline effects use G0/G1 textures
+  without mapping either plane. Batched effects share a single readback
+  with each other and with AOV output. The profile fixture checks inline
+  beauty and requested AOVs; a native-empty fixture checks one shared
+  read for four fallbacks and exact raster AOVs. Five required-GPU unit,
+  R24 hybrid and shader-translation runs, the explicit Compute hybrid
+  suite and five S10 support runs passed. Strict R26 reproduced all 207
+  scores and unchanged pins. Unchanged full-size Metal S10 Tier 2 improved
+  from 100.053 ms / 9.995 fps to 93.315 ms / **10.716 fps**; primary
+  readback went from 6.899 ms to no work, and the baseline regression check
+  passed. Tier 2 still misses 30 fps; bounce transport is the largest cost.
+  `GATE: all passed` (2790 tests).
+- **Live GPU ambient visibility:** Inline AO now keeps its unstrengthened
+  history on the GPU and copies the strengthened result to the AO-only
+  R32Float or mixed RGBA32Float lighting texture. The cropped test matched
+  batched AO on Compute and Metal across interleaved jitters, both formats,
+  cancellation, sticky CPU fallback and reset. Five required-GPU unit,
+  R24 hybrid and shader-translation runs passed. Strict R26 reproduced all
+  207 scores with unchanged pins. Unchanged Metal S10 Tier 2 went from
+  115.322 ms / 8.671 fps to 100.053 ms / **9.995 fps** (AO 15.419 →
+  3.839 ms, upload 8.184 → 4.764 ms), with no phase exceeding the
+  baseline regression limit. Tier 2 still missed 30 fps at this checkpoint.
+  `GATE: all passed` (2788 tests).
+- **Standalone GPU AO history and layer copy:** On Metal, an odd 19×11
+  film matched the CPU running mean through first, discarded, accepted and
+  saturated samples. The probe copied strengthened visibility into
+  R32Float and RGBA32Float, preserving exact open pixels, zero padding and
+  neighboring layers. Five required-GPU renderer unit, R24 hybrid and
+  three-backend shader-translation runs passed. Live AO is unchanged and
+  no new S10 measurement was taken. `GATE: all passed` (2788 tests).
+- **Standalone GPU AO spatial reconstruction:** A cropped 3×3 film
+  chained raw quarter-rate AO into the new scalar filter on Compute and
+  actual Metal. All four phases matched one CPU filter pass, with exact
+  default-open visibility outside the crop. The fixture distinguishes one
+  pass from zero or two. Five required-GPU unit, R24 hybrid and
+  shader-translation runs passed. Live AO still uses the CPU filter; no
+  new S10 measurement was taken for the standalone probe.
+  `GATE: all passed` (2786 tests).
+- **Live GPU direct-shadow history:** Inline shadows now keep both padded
+  planes on the GPU and copy them into compact layers zero and one in
+  the same submission as resident bounce layers. The cropped probe
+  matched the batched reference on Compute and actual Metal across
+  interleaved jitters, cancellation, fallback and reset, including both
+  luminance channels. Five required-GPU unit, R24 hybrid and translation
+  runs passed. Strict R26 reproduced all 207 score lines with unchanged
+  pins. Unchanged full-size Metal S10 improved from 122.748 ms /
+  8.147 fps to 115.322 ms / **8.671 fps** (shadows 25.988 → 21.773 ms,
+  upload 15.070 → 8.184 ms). No measured phase exceeded the baseline
+  regression limit. Tier 2 still misses 30 fps. `GATE: all passed`
+  (2785 tests).
+- **Planner review — grazing secondary visibility:** Merged the planner's
+  crate-wide GPU unit-test lock and applied it to the newer probes. The
+  batched reference and shared inline bounce shader now use the R23
+  position-scaled geometric-normal offset for secondary light visibility.
+  Compute and actual Metal passed the sub-degree open-light check and the
+  translated one-ULP case (unoffset ray blocked, corrected ray clear).
+  Five required-GPU unit, R24 hybrid and shader-translation runs passed;
+  strict R26 reproduced all 207 scores and left pins unchanged. The
+  original failure did not reproduce locally; Ubuntu lavapipe still
+  needs CI confirmation. `GATE: all passed` (2785 tests).
+- **Standalone GPU direct-shadow history:** On an odd 19×11 film, the
+  shared R24.12 kernel converted compact shadow pairs into two padded
+  planes, preserving both luminance channels. Metal matched the CPU
+  history across first, abandoned, subsequent and saturated updates.
+  Direct copies preserved the surrounding lighting layers; fallback
+  restored interleaved pairs. Five required-GPU renderer unit, R24 hybrid
+  and shader-translation runs passed. Live shadow dispatch is unchanged;
+  no new S10 measurement was taken for the standalone probe.
+  `GATE: all passed` (2761 tests).
+- **Live GPU reflection history:** Inline reflections and GI share a
+  history pipeline but retain independent per-jitter means. Both resident
+  means copy into their compact lighting layers in one submission. Cropped
+  HDR transport with secondary lighting matched the CPU mean on Compute
+  and actual Metal across jitters, cancellation, fallback and reset.
+  Five required-GPU runs passed the renderer unit, R24 hybrid and shader
+  translation tests. Strict R26 reproduced all 207 score and pin lines
+  with nine unchanged pins per backend. Unchanged full-size Metal S10
+  improved from 131.357 ms / 7.613 fps to 122.748 ms / **8.147 fps** on
+  the repeat (reflections 35.335 → 32.429 ms, upload 17.927 → 15.070 ms).
+  The first run measured 123.929 ms / 8.069 fps but flagged lighting
+  (2.348 vs 1.970 ms); the repeat was 1.988 ms and passed the same
+  baseline check. The 30 fps target remains unmet. `GATE: all passed`
+  (2760 tests).
+- **Live GPU diffuse history:** Inline GI keeps spatial reconstruction and
+  its per-jitter mean on the GPU and copies the padded mean directly into
+  the compact lighting array. The primary guide readback is still needed.
+  On Compute and actual Metal, the cropped acceptance matched the reference
+  across interleaved jitters, cancellation, GPU-to-CPU fallback and reset.
+  R24 GI quality, convergence and mixed-layer composition passed in five
+  required-GPU runs; strict R26 reproduced all 207 reported scores with
+  nine unchanged pins per backend. Unchanged full-size Metal S10 improved
+  from 150.069 to **131.357 ms** (6.664 to **7.613 fps**); GI went from
+  36.756 to 34.955 ms and hybrid upload from 20.651 to 17.927 ms. The
+  30 fps target remains unmet. `GATE: all passed` (2760 tests).
+- **GPU history layer-copy probe:** Split raw signal encoding from staging
+  readback. On Compute and actual Metal, two diffuse frames on a cropped
+  13×11 film matched CPU spatial filtering and accumulation after a
+  GPU-only transport → filter → history → RGBA32Float array-layer copy.
+  The neighbouring layer was untouched, black pixels stayed exact, and
+  oversized history requests were rejected before encoding. Five
+  required-GPU lib, hybrid and shader-translation runs passed;
+  `GATE: all passed` (2760 tests). This probe did not change live GI or S10;
+  the subsequent live integration is recorded above.
+- **Standalone GPU diffuse history:** R24.12 matched CPU accumulation on
+  Metal on a 19×11 film, including bit-exact first-frame samples, zero
+  row padding, an abandoned update and a saturated frame count. The shader
+  translated to SPIR-V, MSL and HLSL. Five required-GPU lib and
+  translation runs passed; `GATE: all passed` (2760 tests). No live
+  dispatch or S10 change.
+- **Selective native BLAS residency:** Editing one mesh slot now replaces
+  only that slot's BLAS and input buffers; the replacement TLAS uses both
+  new and resident handles. Actual Metal retained one of two populated
+  slots on a single-mesh edit, returned the expected hits after position
+  and index changes and slot additions/removals, and preserved the previous
+  handles, TLAS, statistics and hits after a rejected update. Compute and
+  raster mesh packing are still whole-geometry. Five required-GPU lib
+  and ray-scene runs passed; strict R26 reproduced all 207 reported scores
+  with nine unchanged pins per backend. Unchanged full-size M5 Pro S10
+  measured **109.598 fps** Tier 1 and **6.664 fps** Tier 2 (actual Metal,
+  150.069 ms vs the previous 150.339 ms). The warm fixture does not measure
+  edit acceleration, and Tier 2 still misses 30 fps. Vulkan RT run pending
+  on the owner's RTX 3090. `GATE: all passed`.
+- **Live GPU direct-shadow spatial reconstruction:** The inline pass now
+  filters both shadow RGBA lanes using one guide and weight sum before
+  readback. Compute and actual Metal matched one CPU filter pass on the
+  cropped probe, including both independent luminance channels. The eight
+  samples, no-light bypass, batched fallback and per-jitter history are
+  unchanged. Five required-GPU lib, hybrid and translation runs passed.
+  Strict R26 held at 18/19/23 of 23 against CPU on both backends, with nine
+  unchanged pins and Metal-vs-Compute minima of exact/161.24/75.66 dB.
+  On unchanged full-size Metal S10, shadows fell from 37.288 to 26.307 ms
+  and Tier 2 frame time from 161.447 to 150.339 ms (6.194 to 6.652 fps).
+  The 30 fps target remains unmet. `GATE: all passed` (2757 tests).
+- **Live GPU reflection spatial reconstruction:** Inline reflections now share
+  the R24.11 spatial pipeline with diffuse GI. Cropped HDR reflection output
+  matched one CPU filter pass before per-jitter history on Compute and
+  Metal, across both camera projections and two history frames per jitter.
+  Raw probes and the batched fallback are unchanged. R24 hybrid tests
+  passed; strict R26 held at 18/19/23 of 23 against CPU with all nine pins
+  unchanged, and Metal-vs-Compute minima were exact/161.24/75.66 dB.
+  On unchanged full-size Metal S10, reflections fell from 46.043 to 34.954
+  ms and Tier 2 frame time from 172.353 to 161.447 ms (5.802 to 6.194 fps).
+  The 30 fps target is still unmet. `GATE: all passed` (2757 tests).
+- **Live GPU diffuse spatial reconstruction:** The eight-attempt GI transport
+  and spatial filter now share one encoder; only the filtered buffer is
+  mapped. Batched fallback still filters on the CPU. On cropped guides,
+  Compute and actual Metal matched one CPU spatial pass over the raw inline
+  signal with both camera projections and two jitter/history inputs. The
+  R24 hybrid tests passed; strict R26 retained 18/19/23 of 23 against CPU,
+  all nine existing pins, and Metal-vs-Compute minima of exact/161.24/75.66 dB.
+  On unchanged full-size Metal S10, GI fell from 48.420 to 36.839 ms and
+  frame time from 186.042 to 172.353 ms (5.375 to 5.802 fps).
+  The 30 fps target is still unmet. `GATE: all passed` (2757 tests).
+- **Standalone GPU spatial reconstruction:** The R24.11 filter reads
+  the raw diffuse signal from GPU storage without changing its sample
+  budget. Metal matched the CPU spatial filter on a cropped 19×17
+  fixture covering material, normal, distance and depth rejection,
+  same-material triangle boundaries and cross-workgroup neighbours.
+  The shader translated to SPIR-V, MSL and HLSL. `GATE: all passed`
+  (2757 tests). The live path remains unchanged; no new S10 measurement
+  or Tier 2 throughput claim.
+- **Live reduced-rate GI experiment:** Tested the rotating one-attempt
+  quad entry with the existing spatial filter and per-jitter history. The CPU
+  batched fallback still uses eight attempts. Strict R26 held at 18/19/23 of
+  23 against CPU on Compute and actual Metal with all nine pins unchanged;
+  Metal-vs-Compute minima were exact/155.58/75.66 dB. On the unchanged
+  full-size Metal S10 fixture, median GI fell from 48.420 to 21.958 ms and
+  full Tier 2 frame time fell from 186.042 to 157.717 ms (5.375 to 6.340 fps).
+  The existing R24 emissive-bounce test rejected the candidate: GI dropped
+  to 22.162 dB versus 22.981 dB for the raster baseline, where it must
+  improve PSNR. Kept the eight-attempt default and did not change the test.
+  The 6.340 fps result is experimental, not shipped performance.
+  With the default restored, `GATE: all passed` (2755 tests).
+- **Reduced-rate GI raw dispatch:** Compute and actual Metal matched the
+  independently selected isolated one-ray representatives exactly across
+  all four phases on a cropped 21×19 film. The fixture distinguished
+  triangle, material, normal, depth and distance rejection; covered partial
+  quads across workgroups; and verified full emission weight and exact
+  black for misses and invalid receivers. Five required-GPU lib, hybrid and
+  translation runs passed, and the full gate passed (2754 tests).
+  The live experiment and rejection are recorded above.
+- **Reduced-rate GI checkpoint:** R24.10 specifies a standalone one-attempt
+  diffuse estimator with rotating 2×2 representatives and conservative
+  reconstruction guards. The raw shader translates to SPIR-V, MSL and HLSL
+  for each declared traversal selection. Full gate passed (2753 tests).
+  No host dispatch or live budget change yet; numeric Compute/Metal
+  acceptance and measured R26/S10 runs are still required before adopting it.
+- **Live GPU diffuse GI:** Tier 2 now dispatches the eight diffuse attempts
+  inline, sharing resident geometry with reflections and shadows while
+  retaining the CPU spatial filter, per-jitter history and batched fallback.
+  Cropped warm and cold pixels matched after edits. Same-slot bitmap
+  replacement changed the indirect-only diffuse AOV without recompiling.
+- Unchanged full-size S10 on the M5 Pro (actual Metal): GI fell from
+  **1141.322 ms** to **48.420 ms** and the frame median from
+  **1297.222 ms / 0.771 fps** to **186.042 ms / 5.375 fps**. Tier 2 still
+  misses 30 fps; GI, reflections, shadows, and signal transfer remain
+  substantial. No Tier 1 behavior changed.
+- Strict R26 retained **18/23**, **19/23** and **23/23** vs CPU on both Metal
+  and Compute, with nine unchanged pins. Metal/Compute minima were exact,
+  **161.24 dB** and **75.66 dB**. Five required-GPU lib, hybrid and shader
+  translation runs passed. Full gate: 2752 tests passed, `GATE: all passed`.
+
 - **Raw diffuse GI dispatch:** Compute and actual Metal matched the batched
   reference within the R24.8 raw allowance on cropped, isolated receivers
   with two history indices. Emissive and directly lit secondary hits were
