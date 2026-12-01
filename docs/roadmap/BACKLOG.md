@@ -214,12 +214,12 @@ implementers can avoid collisions.
 | 223 | [Viewport navigation 1 / 2 / 3 and tool keys E / R / T](../agents/tasks/223-nav-tool-keys.md) | L | 153, 152 | done | ui, viewport |
 | 224 | [Keyframe button toggles (click removes an existing key)](../agents/tasks/224-keyframe-toggle.md) | L | 090, 150 | done | ui, anim |
 | 225 | [One place to switch model / point / edge / polygon mode](../agents/tasks/225-single-mode-ui.md) | L | 147, 032 | done | ui |
-| 226 | [Dockable panels (egui_dock)](../agents/tasks/226-docking.md) | L | 147 | ready | ui, studio |
-| 227 | [Icon set and reference-style menus, command bar and tool palette](../agents/tasks/227-icons-command-layout.md) | L | 147, 225 | ready | ui |
-| 228 | [Clone toolset at the top level](../agents/tasks/228-mograph-top-level.md) | L | 079, 227 | ready | ui |
+| 226 | [Dockable panels (egui_dock)](../agents/tasks/226-docking.md) | L | 147 | partly done (#67: resizable dock; branch ui/split-docking-and-tool-rail continues) | ui, studio |
+| 227 | [Icon set and reference-style menus, command bar and tool palette](../agents/tasks/227-icons-command-layout.md) | L | 147, 225 | partly done (#67: icon toolbar, 43 px icon rail; left: menus from the G10 table, object palette strip) | ui |
+| 228 | [Clone toolset at the top level](../agents/tasks/228-mograph-top-level.md) | L | 079, 227 | partly done (#67: one-click Cloner group; left: palette strip groups, top-level menu) | ui |
 | 229 | [Object manager hierarchy cues and row separation](../agents/tasks/229-object-manager-visuals.md) | L | 149 | done | ui |
 | 230 | [Script Manager: scene lookup and context search](../agents/tasks/230-script-lookup.md) | L | 160, 215 | ready | ui, script, luau |
-| 231 | [Attribute manager: settings divided into tabs and groups](../agents/tasks/231-attribute-tabs.md) | L | 150 | ready | core, generators, ui, all node crates |
+| 231 | [Attribute manager: settings divided into tabs and groups](../agents/tasks/231-attribute-tabs.md) | L | 150 | partly done (#67: tab heuristics; left: the observed tab names and orders, G1/G4) | core, generators, ui, all node crates |
 | 232 | [Keyframe drafts from every edit route, shown in the viewport](../agents/tasks/232-keyframe-drafts.md) | L, G | 224, 097, 151 | done (parity-pending: G5 discard rules) | ui, app, anim, viewport |
 | 233 | [Apply the owner's GUI session: key map, object manager rows, key indicators, window metrics](../agents/tasks/233-apply-gui-session.md) | L | 223, 229, 232 | done (parity-pending: G1/G2/G4 details) | ui, viewport |
 | 234 | [Forge theme: mint state accent, amber selection everywhere](../agents/tasks/234-forge-theme-selection.md) | L, K | 233 | done (parity-pending: the owner's Mac check of the look) | ui, viewport |

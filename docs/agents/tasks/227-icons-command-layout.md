@@ -26,3 +26,4 @@ Sources: owner notes N1–N8 and GUI sessions G1/G2/G5 in [../../parity/GUI-SESS
 5. Fill in the Report below and set the Status line to `done`, or `blocked` with the reason.
 
 ## Report (implementer fills in)
+- Owner PR #67 (2026-11-27) delivered the icon toolbar and the 43 px icon tool rail (UI.md §11). Left: menus and their order as data from the observed G10 menu table (GUI-SESSIONS.md), and the object palette strip of §29.1.

@@ -24,3 +24,4 @@ Sources: owner notes N1–N8 and GUI sessions G1/G2/G5 in [../../parity/GUI-SESS
 5. Fill in the Report below and set the Status line to `done`, or `blocked` with the reason.
 
 ## Report (implementer fills in)
+- Owner PR #67 (2026-11-27) added a one-click Cloner group to the command bar. Left: the object palette strip's clone-toolset group with effectors and fields, and a top-level clone-toolset menu (G10 table).
