@@ -200,9 +200,13 @@ pub struct Theme {
     pub divider: Color32,
     pub text: Color32,
     pub weak_text: Color32,
-    /// Active tool, mode, checked toggle and active tab (mint).
+    /// Mint for state drawn as text, strokes and glyphs (links, console results, guide text,
+    /// active outlines); readable on every surface.
     pub state: Color32,
-    /// Text on a `state` fill.
+    /// The fill of an active tool, mode, checked toggle and active tab (owner's choice
+    /// 2026-11-27: a darker mint in the dark theme, so active buttons are calmer).
+    pub state_fill: Color32,
+    /// Text on a `state_fill`.
     pub state_text: Color32,
     /// The playhead and keys around it (mint; equal to `state`).
     pub time: Color32,
@@ -251,7 +255,8 @@ impl Theme {
                 divider: rgb(0x404041),
                 text: rgb(0xE8EDF2),
                 weak_text: rgb(0xA7B2C0),
-                state: rgb(0x34675C),
+                state: rgb(0x73D6BC),
+                state_fill: rgb(0x34675C),
                 state_text: rgb(0xFFFFFF),
                 time: rgb(0x73D6BC),
                 selection: rgb(0xF3B36B),
@@ -274,6 +279,7 @@ impl Theme {
                 text: rgb(0x161B22),
                 weak_text: rgb(0x465162),
                 state: rgb(0x0B6B57),
+                state_fill: rgb(0x0B6B57),
                 state_text: rgb(0xFFFFFF),
                 time: rgb(0x0B6B57),
                 selection: rgb(0x8F4C00),
@@ -296,6 +302,7 @@ impl Theme {
                 text: rgb(0xFFFFFF),
                 weak_text: rgb(0xD8D8D8),
                 state: rgb(0x5CFFD8),
+                state_fill: rgb(0x5CFFD8),
                 state_text: rgb(0x000000),
                 time: rgb(0x5CFFD8),
                 selection: rgb(0xFFC266),
@@ -385,7 +392,7 @@ impl Theme {
         v.hyperlink_color = self.state;
         // egui's checked buttons and selectable labels are modes and tabs: the state colour.
         // Selected things use `selection` explicitly (`selection_scope`).
-        v.selection.bg_fill = self.state;
+        v.selection.bg_fill = self.state_fill;
         v.selection.stroke = Stroke::new(1.0, self.state_text);
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, self.divider);
         v.widgets.noninteractive.bg_fill = self.panel;

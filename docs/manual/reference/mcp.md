@@ -218,6 +218,8 @@ Move the timeline to a frame, clamped to the project range (alias of timeline_se
 | `io_formats` | Exchange Formats. Not an undoable edit. Runs command `io.formats`. |
 | `file_import_dialog` | Import.... Not an undoable edit. Runs command `file.import_dialog`. |
 | `file_export_dialog` | Export.... Not an undoable edit. Runs command `file.export_dialog`. |
+| `browser_import_material` | Import Material Preset. Undoable editing command. Runs command `browser.import_material`. |
+| `browser_open_sample` | Open Sample Scene. Not an undoable edit. Runs command `browser.open_sample`. |
 | `browser_list` | List Presets. Not an undoable edit. Runs command `browser.list`. |
 | `browser_load` | Load Preset. Undoable editing command. Runs command `browser.load`. |
 | `browser_save_preset` | Save Preset. Not an undoable edit. Runs command `browser.save_preset`. |
@@ -260,6 +262,7 @@ Move the timeline to a frame, clamped to the project range (alias of timeline_se
 | `restriction_set` | Restrict Deformer. Undoable editing command. Runs command `restriction.set`. |
 | `user_data_add` | Add User Data. Undoable editing command. Runs command `user_data.add`. |
 | `material_create` | Create Material. Undoable editing command. Runs command `material.create`. |
+| `material_convert_to_node` | Convert to Node Material. Undoable editing command. Runs command `material.convert_to_node`. |
 | `material_set_graph` | Edit Material Graph. Undoable editing command. Runs command `material.set_graph`. |
 | `material_delete` | Delete Material. Undoable editing command. Runs command `material.delete`. |
 | `material_assign` | Assign Material. Undoable editing command. Runs command `material.assign`. |

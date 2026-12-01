@@ -36,17 +36,20 @@ fn hex(c: Color32) -> String {
 }
 
 #[test]
-fn the_dark_tokens_are_the_proposals() {
+fn the_dark_tokens_are_the_owners() {
+    // The proposal's palette (owner note N11), with the surfaces and the active-button fill
+    // the owner set on 2026-11-27 (PR #67): neutral greys and a darker mint fill.
     let t = Theme::of(ThemeKind::Dark);
     let expect = [
-        (t.window, "#171B21"),
-        (t.panel, "#20262E"),
-        (t.viewport, "#252C35"),
-        (t.input, "#181D24"),
-        (t.divider, "#343D49"),
+        (t.window, "#191919"),
+        (t.panel, "#252526"),
+        (t.viewport, "#2A2A2B"),
+        (t.input, "#1C1C1D"),
+        (t.divider, "#404041"),
         (t.text, "#E8EDF2"),
         (t.weak_text, "#A7B2C0"),
         (t.state, "#73D6BC"),
+        (t.state_fill, "#34675C"),
         (t.selection, "#F3B36B"),
         (t.record, "#F17A80"),
     ];
@@ -124,7 +127,10 @@ fn every_role_colour_is_readable_on_every_surface() {
                 );
             }
         }
-        assert!(contrast(t.state_text, t.state) >= 4.5, "{n}: state text");
+        assert!(
+            contrast(t.state_text, t.state_fill) >= 4.5,
+            "{n}: state text"
+        );
         assert!(
             contrast(t.selection_text, t.selection) >= 4.5,
             "{n}: selection text"
@@ -185,7 +191,7 @@ fn visuals_use_the_state_colour_for_modes_and_the_input_colour_for_fields() {
     for k in ThemeKind::ALL {
         let t = Theme::of(k);
         let v = t.visuals();
-        assert_eq!(v.selection.bg_fill, t.state, "{}", k.name());
+        assert_eq!(v.selection.bg_fill, t.state_fill, "{}", k.name());
         assert_eq!(v.selection.stroke.color, t.state_text, "{}", k.name());
         assert_eq!(v.hyperlink_color, t.state);
         assert_eq!(v.extreme_bg_color, t.input);
@@ -204,7 +210,7 @@ fn a_selection_scope_draws_the_selection_colour_and_restores_the_state_colour() 
             assert_eq!(ui.visuals().selection.bg_fill, t.selection);
             assert_eq!(ui.visuals().selection.stroke.color, t.selection_text);
         });
-        assert_eq!(ui.visuals().selection.bg_fill, t.state);
+        assert_eq!(ui.visuals().selection.bg_fill, t.state_fill);
     });
     out.textures_delta.clear();
 }

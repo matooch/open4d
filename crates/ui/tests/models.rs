@@ -69,7 +69,8 @@ fn default_dock_layout_is_ours() {
             Panel::Timeline,
             Panel::DopeSheet,
             Panel::ValueGraph,
-            Panel::Coordinates
+            Panel::Coordinates,
+            Panel::Materials
         ]
     );
     assert_eq!(d.tabs(Area::Left), [Panel::ToolPalette]);
@@ -234,7 +235,7 @@ fn theme_meets_contrast_targets() {
     assert!(contrast(t.text, t.panel) >= 7.0);
     assert!(contrast(t.text, t.window) >= 7.0);
     assert!(contrast(t.weak_text, t.panel) >= 4.5);
-    assert!(contrast(t.state_text, t.state) >= 4.5);
+    assert!(contrast(t.state_text, t.state_fill) >= 4.5);
     assert!(contrast(t.selection_text, t.selection) >= 4.5);
     assert!((contrast(egui::Color32::WHITE, egui::Color32::BLACK) - 21.0).abs() < 1e-6);
 }
