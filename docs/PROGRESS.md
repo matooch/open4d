@@ -33,7 +33,7 @@ all three OS. Definitions: [roadmap/README.md](roadmap/README.md).
 | S7 | Animation polish: dope sheet, broken/weighted tangents, easing, loop | ✅ passes | – |
 | S8 | Look-dev: area light, DOF camera, node material, CPU render + AOVs | ✅ passes (146) | Cross-OS reference check confirmed by CI |
 | S9 | Import FBX / glTF / Alembic from the reference app, matches | ✅ passes (171): 6 cases × FBX, GLB, Alembic, STL through the CLI | glTF skinned-arm poses at f15/f30 pinned KNOWN_MISMATCH (≤ 5e-4) |
-| S10 | 1 M polygons + 10 k clones, ≥ 20 fps, 30-min fuzz without crash | 🔴 measured (204): M5 Pro Tier 1 0.86 fps, Tier 2 0.21 fps | Brief 214 (persistent GPU scene, RT effect budgets); RTX 3090 run |
+| S10 | 1 M polygons + 10 k clones, ≥ 20 fps, 30-min fuzz without crash | 🟡 Tier 1 100 fps (target 60, met); Tier 2 10.7 fps (target 30) on the M5 Pro (214) | 214 continues (bounce transport); RTX 3090 run |
 | S11 | Behaviours: Luau-built cloner with a stateful behaviour, gamepad + MIDI (injected), live play, recorded, rendered byte-identically, scrubbed | ⚪ not started | Briefs 215–222 (area P, D21) |
 
 ## Areas
@@ -55,7 +55,7 @@ all three OS. Definitions: [roadmap/README.md](roadmap/README.md).
 | M · File exchange | 12 / 12 | Done: S9 passes (171). Open: glTF skin-pose KNOWN_MISMATCH, PLY/USD/morph not observed |
 | N · Platform, packaging, docs | 13 / 14 | 185 v1.0 release checklist (last) |
 | P · Behaviours, live input, play mode (Luau, Rust; D21) | 0 / 8 | Briefs 215–222 queued after 213: Luau runtime and builder scripts, behaviour tag with start/update and a per-frame cache, inputs (keyboard, gamepad, MIDI, OSC) through named actions, input tracks, play mode, bulk clone API, Rust behaviours, `forge play` and S11 |
-| R · Real-time GPU renderer | 13 / 16 | All three tiers built: raster + post (198, 199), hybrid RT (201), real-time path tracing (202), RT on Metal (211) and Vulkan (212, matches compute on lavapipe; RTX 3090 run pending), cross-tier tests (203), S10 benchmark (204). **214 performance in progress** (S10 on M5 Pro: Tier 1 now 100 fps, target 60, met; Tier 2 0.77 fps of 30, diffuse GI 1,141 ms is next), 213 Tier 1/2 quality gaps (mat-glossy), 210 DX12 shadows |
+| R · Real-time GPU renderer | 13 / 16 | All three tiers built: raster + post (198, 199), hybrid RT (201), real-time path tracing (202), RT on Metal (211) and Vulkan (212, matches compute on lavapipe; RTX 3090 run pending), cross-tier tests (203), S10 benchmark (204). **214 performance in progress** (S10 on M5 Pro: Tier 1 100 fps, target 60, met; Tier 2 10.7 fps of 30, after diffuse GI, reflections, shadows and AO moved to the GPU with GPU-resident history; bounce transport is the largest cost now; grazing secondary rays offset by position magnitude), 213 Tier 1/2 quality gaps (mat-glossy), 210 DX12 shadows |
 
 ## Next implementer run (run 10)
 
